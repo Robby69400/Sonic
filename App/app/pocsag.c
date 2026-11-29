@@ -12,7 +12,7 @@
  *
  * SCAN RAPIDE PAR SEUIL RSSI
  *  - Les canaux de la scanlist « POCSAG » sont relus à la volée.
- *  - Sur chaque canal : accord, POCSAG_SETTLE_MS (5 ms) de stabilisation,
+ *  - Sur chaque canal : accord, POCSAG_SETTLE_MS (12 ms) de stabilisation,
  *    puis LECTURE DU RSSI. Si RSSI <= plancher + marge, on saute
  *    immédiatement au canal suivant (aucun dwell). Sinon, on lance le
  *    dwell (40 ms si signal marginal, 100 ms si signal franc).
@@ -54,14 +54,14 @@
  *    mots non corrigeables (nBad).
  *
  * TAILLE DES MESSAGES
- *  - MSG_MAX = 320 caractères. page_t.len, sl_t.len et sl_t.alen sont
+ *  - MSG_MAX = 254 caractères. page_t.len, sl_t.len et sl_t.alen sont
  *    uint16_t (sinon troncature à 255).
  *
  * STOCKAGE (flash externe, 0x012000–0x017FFF, 24 576 o, 6 secteurs de 4 Ko)
- *   [0x012000, 0x012018) : en-tête (24 o)
- *                          magic + crc + pool_head + count + head
- *   [0x012018, 0x012C98) : anneau pages (200 × 16 o = 3 200 o)
- *   [0x012C98, 0x018000) : pool froid (~21 384 o, circulaire)
+ *   [0x012000, 0x012010) : en-tête (16 o)
+ *                          magic + crc + pool_head + count + head + _pad
+ *   [0x012010, 0x012C90) : anneau pages (200 × 16 o = 3 200 o)
+ *   [0x012C90, 0x018000) : pool froid (~21 360 o, circulaire)
  *
  * AFFICHAGE
  *  - Écran avant messages : touche '*' alterne noms des canaux / fréquences.
@@ -134,7 +134,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define STEP_512    3495u
 #define DUP_512     300u
 #define PLL_SHIFT   3
-#define DIRTY_WORDS 8u
+#define DIRTY_WORDS 1u      /* Ne bloque plus les 8 mots suivants après une erreur BCH */
 
 #define BAUD_1200   1200u
 #define BAUD_512    512u
@@ -142,7 +142,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define SYNC        0x7CD215D8u
 #define IDLE        0x7A89C197u
 #define GEN         0x769u
-#define SYNC_ERR    2u
+#define SYNC_ERR    3u      /* Tolère jusqu'à 3 bits faux sur le mot de synchro (32 bits) */
 #define BATCH_WORDS 16u
 #define HUNT        0xFFu
 #define FUNC_NUMERIC 0u
@@ -151,7 +151,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define AUTO_MARGIN    9
 #define MSG_MAX     254u       /* plafond stockage/affichage (fusion incluse) */
 #define GAP         0x7Fu
-#define BAD_RUN     3u
+#define BAD_RUN     5u      /* Tolère 5 mots consécutifs mauvais avant de couper la page */
 
 /* Seuil de rejet des messages trop courts (tone-only inclus). */
 #define POCSAG_MIN_MSG_LEN  10u
@@ -182,10 +182,10 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define KEY_DEBOUNCE_MAX_MS   100u  /* tolérance KEY_INVALID (rebond) */
 
 /* LED */
-#define LED_ON_SCAN_MS        400u   /* 1 s allumée en scan */
-#define LED_PERIOD_SCAN_MS    2000u   /* toutes les 5 s */
+#define LED_ON_SCAN_MS        400u   /* 400 ms allumée en scan */
+#define LED_PERIOD_SCAN_MS    2000u   /* toutes les 2 s */
 #define LED_ON_UNREAD_MS       100u   /* flash court si non lu */
-#define LED_PERIOD_UNREAD_MS   300u   /* toutes les 1 s */
+#define LED_PERIOD_UNREAD_MS   300u   /* toutes les 300 ms */
 
 /* ============================================================
  * Paramètres du scan
@@ -193,7 +193,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define POCSAG_LIST_NAME    "POCSAG"
 #define POCSAG_MAX_CHANNELS 30u
 
-#define POCSAG_SETTLE_MS        5u
+#define POCSAG_SETTLE_MS       12u   /* 12 ms pour verrouillage PLL et stabilisation DC audio */
 
 #define POCSAG_DWELL_MIN_MS     40u
 #define POCSAG_DWELL_MAX_MS    100u
@@ -771,9 +771,10 @@ static void closePage(sl_t *m){
             return;
         }
 
+        /* Fusion entre slicers : conserver les caractères valides déjà décodés (pas les '?') */
         pocsag_pool_read(q.offset, s_old, n);
         for (unsigned i = 0; i < n; i++)
-            if (i < q.len && (uint8_t)s_old[i] != GAP)
+            if (i < q.len && s_old[i] != '?' && (uint8_t)s_old[i] != GAP)
                 s_merged[i] = s_old[i];
         pocsag_pool_write(q.offset, s_merged, n);
         if(n > q.len) q.len = (uint16_t)n;
@@ -1443,7 +1444,7 @@ static void listen(uint32_t dwell_ms){
         next += CYC_PER_SAMPLE;
         g.n++;
         int32_t adc = pocsag_af_capture_sample();
-        dc += ((adc << 4) - dc) >> 8;
+        dc += ((adc << 4) - dc) >> 7;   /* Convergence DC plus rapide (~13 ms) */
         int32_t x = adc - (dc >> 4);
         sum4 += x - box4[bi & 3u];
         box4[bi & 3u] = x;
@@ -1464,7 +1465,11 @@ static void listen(uint32_t dwell_ms){
             cnt++;
         } else {
             cnt = 0;
-            houseLight();
+            if (!active) {
+                houseLight();
+            } else {
+                ledTick(); /* Évite les trous d'échantillonnage pendant le décodage actif */
+            }
             if (g_pocsagScanStop) break;
         }
 
@@ -1547,7 +1552,6 @@ void APP_RunPocsagScan(void)
         UI_PrintStringSmallBold("MAX 30 LOADED", 0, 0, 2);
         ST7565_BlitFullScreen();
         SYSTEM_DelayMs(1500);
-    
     }
 
     if (!g.nCh) {
