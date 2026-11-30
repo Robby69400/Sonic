@@ -862,18 +862,9 @@ static void adda(sl_t *m, unsigned ch){
 }
 static void codeword(sl_t *m, uint32_t cw){
     unsigned good = fix(&cw);
-    if(!good){
-        m->nBad++;
-        m->dirty = DIRTY_WORDS;
-    } else {
-        if(good == 2u) m->nFixed++;
-        if(m->dirty){
-            m->dirty--;
-            if(good == 2u) good = 0;
-        }
-    }
-    unsigned n = m->func == FUNC_NUMERIC ? 4u : 7u;
+        unsigned n = m->func == FUNC_NUMERIC ? 4u : 7u;
     if(!good || cw + 1u < 2u){
+        m->nBad++;
         if(!m->has) return;
         if(++m->badrun >= BAD_RUN){ closePage(m); return; }
         unsigned left = m->na + 20u;
@@ -890,6 +881,7 @@ static void codeword(sl_t *m, uint32_t cw){
         }
         return;
     }
+    if(good == 2u) m->nFixed++;
     m->ok++;
     m->live = 1;
     if(cw == IDLE){ closePage(m); return; }
@@ -1018,12 +1010,14 @@ static void ledTick(void)
     if (g.led) {
         g.led = 0;
         BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
+        BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, false);
         const uint32_t period = g.hasUnread ? LED_PERIOD_UNREAD_MS : LED_PERIOD_SCAN_MS;
         const uint32_t on     = g.hasUnread ? LED_ON_UNREAD_MS     : LED_ON_SCAN_MS;
         g.ledNextMs = now + (period - on);
     } else {
         g.led = 1;
-        BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
+        if(g.hasUnread) BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
+        else BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
         g.ledNextMs = now + (g.hasUnread ? LED_ON_UNREAD_MS : LED_ON_SCAN_MS);
     }
 }
