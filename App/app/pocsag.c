@@ -151,7 +151,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define AUTO_MARGIN    9
 #define MSG_MAX     254u       /* plafond stockage/affichage (fusion incluse) */
 #define GAP         0x7Fu
-#define BAD_RUN     5u      /* Tolère 5 mots consécutifs mauvais avant de couper la page */
+#define BAD_RUN     10u      /* Tolère 5 mots consécutifs mauvais avant de couper la page */
 
 /* Seuil de rejet des messages trop courts (tone-only inclus). */
 #define POCSAG_MIN_MSG_LEN  10u
@@ -182,8 +182,8 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define KEY_DEBOUNCE_MAX_MS   100u  /* tolérance KEY_INVALID (rebond) */
 
 /* LED */
-#define LED_ON_SCAN_MS        400u   /* 400 ms allumée en scan */
-#define LED_PERIOD_SCAN_MS    2000u   /* toutes les 2 s */
+#define LED_ON_SCAN_MS        200u   /* 200 ms allumée en scan */
+#define LED_PERIOD_SCAN_MS    1000u   /* toutes les 1 s */
 #define LED_ON_UNREAD_MS       100u   /* flash court si non lu */
 #define LED_PERIOD_UNREAD_MS   300u   /* toutes les 300 ms */
 
@@ -204,8 +204,8 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define POCSAG_LOCK_GOOD    24u
 #define POCSAG_LOCK_RATIO   4u
 #define POCSAG_SYNC_WAIT_MS 1500u
-#define POCSAG_END_MS       100u
-#define POCSAG_MAX_RX_MS    2000u
+#define POCSAG_END_MS       300u
+#define POCSAG_MAX_RX_MS    6000u
 
 #define MS_SAMPLES(ms)  ((uint32_t)(ms) * (FS / 1000u))
 
@@ -493,6 +493,16 @@ static void pocsag_flash_wipe(void)
     g_cur_valid = false;
 }
 
+/* Alloue un nouveau segment dans le pool circulaire. Retourne l'offset alloué. */
+static uint16_t pocsag_pool_alloc(unsigned n)
+{
+    if ((uint32_t)g_hdr.pool_head + n > POCSAG_POOL_SIZE)
+        g_hdr.pool_head = 0;
+    uint16_t off = g_hdr.pool_head;
+    g_hdr.pool_head = (uint16_t)((off + n) % POCSAG_POOL_SIZE);
+    return off;
+}
+
 /* ============================================================
  * Capture audio PA4
  * ============================================================ */
@@ -734,7 +744,7 @@ static void closePage(sl_t *m){
         if(2u * gaps > n) return;
 
         /* Rejet si trop de mots BCH corrigés (page douteuse). */
-        if(m->nBad + m->nFixed > 8u && m->nFixed * 2u > m->nBad + m->nFixed)
+        if(m->nBad + m->nFixed > 16u && m->nFixed * 2u > m->nBad + m->nFixed)
             return;
 
         /* Rejet des messages sans aucune lettre (bruit, fausses pages). */
@@ -751,7 +761,7 @@ static void closePage(sl_t *m){
 
     g.redraw |= REDRAW_FRAME;
 
-    for(unsigned j = 0; j < g_hdr.count && j < 2u; j++){
+    for(unsigned j = 0; j < g_hdr.count && j < 8u; j++){
         page_t q;
         pocsag_page_load(j, &q);
         if(q.ric != m->ric || PAGE_GET_FUNC(&q) != m->func) continue;
@@ -771,29 +781,35 @@ static void closePage(sl_t *m){
             return;
         }
 
-        /* Fusion entre slicers : conserver les caractères valides déjà décodés (pas les '?') */
-        pocsag_pool_read(q.offset, s_old, n);
-        for (unsigned i = 0; i < n; i++)
-            if (i < q.len && s_old[i] != '?' && (uint8_t)s_old[i] != GAP)
+        /* Fusion entre slicers : conserver les caractères valides déjà décodés (pas les '?')
+         * Lecture bornée à q.len pour ne pas piocher dans le segment voisin. */
+
+        unsigned rn = (q.len < n) ? q.len : n;
+        pocsag_pool_read(q.offset, s_old, rn);
+        for (unsigned i = 0; i < rn; i++)
+            if (s_old[i] != '?' && (uint8_t)s_old[i] != GAP)
                 s_merged[i] = s_old[i];
-        pocsag_pool_write(q.offset, s_merged, n);
-        if(n > q.len) q.len = (uint16_t)n;
+
+        /* Réécrit dans un NOUVEAU segment : l'ancien offset peut être trop
+         * court pour accueillir n octets. */
+        uint16_t new_off = pocsag_pool_alloc(n);
+        pocsag_pool_write(new_off, s_merged, n);
+        q.offset = new_off;
+        q.len = (uint16_t)n;
         pocsag_page_store_phys(pocsag_phys(j), &q);
         g_hdr_dirty = true;
         pocsag_hdr_flush();
         if (j == 0) g_cur_valid = false;
         return;
     }
-
+    
     unsigned msg_len = n;
-    if ((uint32_t)g_hdr.pool_head + msg_len > POCSAG_POOL_SIZE)
-        g_hdr.pool_head = 0;
-    uint16_t current_offset = g_hdr.pool_head;
+    uint16_t current_offset = pocsag_pool_alloc(msg_len);
 
     for(unsigned i = 0; i < n; i++)
         g_pool_ram[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
     pocsag_pool_write(current_offset, g_pool_ram, n);
-    g_hdr.pool_head = (uint16_t)((current_offset + msg_len) % POCSAG_POOL_SIZE);
+
 
     g_hdr.head = (uint16_t)((g_hdr.head + MAX_MSGS - 1u) % MAX_MSGS);
     if (g_hdr.count < MAX_MSGS) g_hdr.count++;
