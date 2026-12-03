@@ -129,6 +129,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define REG_67      0x67    /* RSSI */
 
 #define NSL         3u
+#define NSL_DUAL    (NSL * 2u)
 #define STEP_1200   8192u
 #define DUP_1200    128u
 #define STEP_512    3495u
@@ -297,7 +298,7 @@ _Static_assert(POCSAG_POOL_SIZE < 65536u,
 /* ============================================================
  * État global (RAM minimale)
  * ============================================================ */
-static sl_t          g_sl[NSL];
+static sl_t          g_sl[NSL_DUAL];
 
 static pocsag_hdr_t  g_hdr;
 static bool          g_hdr_dirty;
@@ -342,6 +343,7 @@ struct {
     bool     showScan;       /* true = écran SCAN, false = écran messages */
     bool     filterOn;       /* touche 4 : filtrage des messages actif */
     sl_t     *sl;
+    uint32_t msgChMask;   /* bit i = canal i ayant reçu un message */
 } g = { .cw = 0, .showNames = 1, .baud = BAUD_1200, .showScan = true, .filterOn = true };
 
 volatile bool g_pocsagScanStop = false;
@@ -355,44 +357,6 @@ static void *pocsag_memset(void *d, int c, size_t n) {
 static void *pocsag_memcpy(void *d, const void *s, size_t n) {
     uint8_t *p = d; const uint8_t *q = s;
     while (n) { --n; p[n] = q[n]; } return d;
-}
-
-/* ============================================================
- * Lecture modulation / bande / step canal en flash
- * ============================================================ */
-static uint8_t LookupChannelModulation(uint16_t ch)
-{
-    uint8_t tmp;
-    uint8_t data[8];
-    uint32_t address = (uint32_t)ADRESS_CHANNELS + ((uint32_t)ch * 16U) + 8U;
-
-    PY25Q16_ReadBuffer(address, data, sizeof(data));
-
-    tmp = data[3] >> 4;
-#ifdef MODULATION_UKNOWN
-    if (tmp >= MODULATION_UKNOWN)
-        tmp = MODULATION_FM;
-#endif
-
-    uint8_t channelBandwidth;
-    if (data[4] == 0xFFu) {
-        channelBandwidth = BK4819_FILTER_BW_WIDE;
-    } else {
-        const uint8_t d4 = data[4];
-        channelBandwidth = (uint8_t)!!((d4 >> 1) & 1u);
-        if (channelBandwidth != BK4819_FILTER_BW_WIDE)
-            channelBandwidth = (uint8_t)(((d4 >> 5) & 3u) + 1u);
-    }
-    (void)channelBandwidth;
-
-    tmp = data[6];
-#ifdef STEP_N_ELEM
-    if (tmp >= STEP_N_ELEM)
-        tmp = STEP_12_5kHz;
-#endif
-    (void)tmp;
-
-    return (uint8_t)(data[3] >> 4);
 }
 
 /* ============================================================
@@ -676,20 +640,6 @@ static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx)
     return 0;
 }
 
-static uint8_t pocsag_channel_mod_at(int8_t listIdx, uint16_t idx)
-{
-    uint16_t n = 0;
-    for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
-        uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
-            if (n == idx)
-                return LookupChannelModulation(ch);
-            n++;
-        }
-    }
-    return MODULATION_FM;
-}
-
 /* ============================================================
  * Décodage (app POCSAG RX, inchangé + comptage BCH)
  * ============================================================ */
@@ -730,86 +680,80 @@ static void closePage(sl_t *m){
     }
 
     const uint8_t *t = (const uint8_t *)m->text;
-    unsigned n = m->len, gaps = 0, lost = 0;
+    unsigned n = m->len, gaps = 0;
     while(n && (t[n - 1u] == GAP || (m->func == FUNC_NUMERIC && t[n - 1u] == ' ')))
-        lost |= t[--n] == GAP;
-    for(unsigned i = 0; i < n; i++) gaps += t[i] == GAP;
+        n--;
+    for(unsigned i = 0; i < n; i++) gaps += (t[i] == GAP);
 
     if (g.filterOn) {
-        /* Numérique pur sans alpha : rejeté (uniquement si filtre actif). */
         if(m->func == FUNC_NUMERIC && n > 0u && !m->alpha)
             return;
-
         if(n < POCSAG_MIN_MSG_LEN) return;
         if(2u * gaps > n) return;
-
-        /* Rejet si trop de mots BCH corrigés (page douteuse). */
         if(m->nBad + m->nFixed > 16u && m->nFixed * 2u > m->nBad + m->nFixed)
             return;
 
-        /* Rejet des messages sans aucune lettre (bruit, fausses pages). */
-        {
-            unsigned letters = 0;
-            for (unsigned i = 0; i < n; i++) {
-                unsigned ch = (uint8_t)t[i];
-                if (ch == GAP) continue;
-                if ((ch | 32u) - 'a' < 26u) letters++;
-            }
-            if (letters == 0u) return;
+        unsigned letters = 0;
+        for (unsigned i = 0; i < n; i++) {
+            unsigned ch = (uint8_t)t[i];
+            if (ch == GAP) continue;
+            if (((ch | 32u) - 'a') < 26u) letters++;
         }
+        if (letters == 0u) return;
     }
 
     g.redraw |= REDRAW_FRAME;
-
+    int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
+    if (listIdx >= 0) {
+        for (uint16_t k = 0; k < g.nCh && k < 32u; k++) {
+            if (pocsag_channel_freq_at(listIdx, k) == g.current_freq) {
+                g.msgChMask |= (1u << k);
+                break;
+            }
+        }
+    }
     for(unsigned j = 0; j < g_hdr.count && j < 8u; j++){
         page_t q;
         pocsag_page_load(j, &q);
         if(q.ric != m->ric || PAGE_GET_FUNC(&q) != m->func) continue;
 
-        for(unsigned i = 0; i < n; i++)
-            s_merged[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
+        unsigned out_len = (q.len > n) ? q.len : n;
+        if (out_len > MSG_MAX) out_len = MSG_MAX;
 
-        if(PAGE_GET_ALPHA(&q) != m->alpha){
-            if(!m->alpha) return;
-            page_set_alpha(&q, 1);
-            q.len = (uint16_t)n;
-            pocsag_pool_write(q.offset, s_merged, n);
-            pocsag_page_store_phys(pocsag_phys(j), &q);
-            g_hdr_dirty = true;
-            pocsag_hdr_flush();
-            if (j == 0) g_cur_valid = false;
-            return;
+        for (unsigned i = 0; i < out_len; i++) {
+            if (i < n)
+                s_merged[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
+            else
+                s_merged[i] = '?';
         }
 
-        /* Fusion entre slicers : conserver les caractères valides déjà décodés (pas les '?')
-         * Lecture bornée à q.len pour ne pas piocher dans le segment voisin. */
-
-        unsigned rn = (q.len < n) ? q.len : n;
+        unsigned rn = (q.len < out_len) ? q.len : out_len;
         pocsag_pool_read(q.offset, s_old, rn);
-        for (unsigned i = 0; i < rn; i++)
-            if (s_old[i] != '?' && (uint8_t)s_old[i] != GAP)
-                s_merged[i] = s_old[i];
+        for (unsigned i = 0; i < rn; i++) {
+            if (s_old[i] != '?' && (uint8_t)s_old[i] != GAP) {
+                if (i >= n || s_merged[i] == '?')
+                    s_merged[i] = s_old[i];
+            }
+        }
 
-        /* Réécrit dans un NOUVEAU segment : l'ancien offset peut être trop
-         * court pour accueillir n octets. */
-        uint16_t new_off = pocsag_pool_alloc(n);
-        pocsag_pool_write(new_off, s_merged, n);
+        if (PAGE_GET_ALPHA(&q) != m->alpha && !m->alpha) return;
+        if (m->alpha) page_set_alpha(&q, 1);
+
+        uint16_t new_off = pocsag_pool_alloc(out_len);
+        pocsag_pool_write(new_off, s_merged, out_len);
         q.offset = new_off;
-        q.len = (uint16_t)n;
+        q.len = (uint16_t)out_len;
         pocsag_page_store_phys(pocsag_phys(j), &q);
         g_hdr_dirty = true;
         pocsag_hdr_flush();
         if (j == 0) g_cur_valid = false;
         return;
     }
-    
-    unsigned msg_len = n;
-    uint16_t current_offset = pocsag_pool_alloc(msg_len);
 
+    uint16_t current_offset = pocsag_pool_alloc(n);
     for(unsigned i = 0; i < n; i++)
         g_pool_ram[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
     pocsag_pool_write(current_offset, g_pool_ram, n);
-
 
     g_hdr.head = (uint16_t)((g_hdr.head + MAX_MSGS - 1u) % MAX_MSGS);
     if (g_hdr.count < MAX_MSGS) g_hdr.count++;
@@ -830,7 +774,7 @@ static void closePage(sl_t *m){
     g.cur = 0;
     g.top = 0;
     g_cur_valid = false;
-    g.hasUnread = true;     /* LED clignotera toutes les 1 s */
+    g.hasUnread = true;
     g_hdr_dirty = true;
     pocsag_hdr_flush();
 }
@@ -982,32 +926,6 @@ static void slice(sl_t *m, int32_t y){
     }
 }
 
-static void pocsag_reset_slicer(sl_t *m)
-{
-    m->amp = 0; m->rprev = 0; m->phase = 0;
-    m->sr = 0; m->inv = 0;
-    m->nb = 0; m->word = HUNT;
-    m->has = 0;
-    m->acc = m->na = m->len = 0;
-    m->taint = m->badrun = 0;
-    m->live = 0; m->excuse = 0;
-    m->alen = m->aacc = m->ana = m->ataint = m->actrl = 0;
-    m->alpha = 0; m->dirty = 0;
-    m->ric = 0; m->at = 0;
-    m->func = 0;
-    m->ok = 0;
-    m->nFixed = 0; m->nBad = 0;
-}
-
-static void pocsag_apply_baud(void)
-{
-    for (unsigned k = 0; k < NSL; k++) {
-        sl_t *m = &g_sl[k];
-        m->step = (g.baud == BAUD_512) ? STEP_512 : STEP_1200;
-        m->dup  = (g.baud == BAUD_512) ? DUP_512  : DUP_1200;
-        pocsag_reset_slicer(m);
-    }
-}
 
 /* ============================================================
  * Affichage
@@ -1132,10 +1050,13 @@ static void draw(void)
 
     /* ---- Barre de statut ---- */
     if (g_hdr.count && !g.showScan) {
-        /* Fréquence affichée en négatif dans la barre de statut */
-        char freqStr[16];
-        printFreq(freqStr, p->freq);
-        UI_PrintStringSmallBold(freqStr,0,0,0xFF);
+        /* Fréquence et vitesse (512 ou 1200) affichées en négatif dans la barre de statut */
+        char freqStr[24];
+        char fBuf[16];
+        printFreq(fBuf, p->freq);
+        unsigned baud = PAGE_GET_BAUD(p) ? BAUD_512 : BAUD_1200;
+        snprintf(freqStr, sizeof(freqStr), "%s %u", fBuf, baud);
+        UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
     } else if (!g.showScan) {
         char r[20];
         sprintf(r, "R%u/%u", g.lastRssi, (unsigned)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN);
@@ -1161,7 +1082,11 @@ static void draw(void)
     if (!g.showScan && g_hdr.count) {
         /* En-tête : nom du canal (ou fréquence si nom absent) au lieu du RIC */
         char label[16];
-        pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
+        if (g.cw) {
+            snprintf(label, sizeof(label), "%lu", (unsigned long)p->ric);
+        } else {
+            pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
+        }
         UI_PrintStringSmallBold(label, 0, 0, 0);
 
         unsigned capsEnd = CAPS_END;
@@ -1173,6 +1098,7 @@ static void draw(void)
         const unsigned maxRows = g.cw ? 8u : ROWS;
         const unsigned y0      = g.cw ? 8u : 0u;
         unsigned rows = 0;
+        bool hasMoreAfter = false;
 
         for (unsigned i = 0; i < p->len; i += w, rows++) {
             unsigned n = p->len - i;
@@ -1191,16 +1117,27 @@ static void draw(void)
 
             for (unsigned j = 0; j < n; j++)
                 if ((uint8_t)s2[j] == GAP) s2[j] = '?';
+
+            /* Indique '>' à la fin de la dernière ligne visible s'il reste du texte après */
+            if (r == maxRows - 1u && (i + n < p->len)) {
+                if (n + 1u < sizeof(s2)) {
+                    if (n >= w && n > 0u) s2[n - 1u] = '>';
+                    else s2[n++] = '>';
+                }
+            }
             s2[n] = '\0';
-
             if (r >= maxRows) continue;
-
             if (g.cw) {
                 GUI_DisplaySmallest(s2, 0, (uint8_t)(y0 + r * 6u), false, true);
             } else {
                 UI_PrintStringSmallBold(s2, 0, 0, (uint8_t)(1u + r));
             }
         }
+
+        if (rows > (unsigned)g.top + maxRows) {
+            hasMoreAfter = true;
+        }
+        (void)hasMoreAfter;
 
         if (!g.cw && rows > ROWS)
             lim = rows - ROWS;
@@ -1237,6 +1174,13 @@ static void draw(void)
                 uint32_t fr = pocsag_channel_freq_at(listIdx, idx);
                 if (!fr) continue;
                 pocsag_channel_label_at(listIdx, idx, label, sizeof(label));
+                if (idx < 32u && (g.msgChMask & (1u << idx))) {
+                    size_t len = strlen(label);
+                    if (len + 1u < sizeof(label)) {
+                        label[len] = '>';
+                        label[len + 1u] = '\0';
+                    }
+                }
                 uint8_t col = (uint8_t)(cell / 7u);
                 uint8_t row = (uint8_t)(cell % 7u);
                 uint8_t y   = (uint8_t)(row);   /* ligne 0 réservée au bandeau SCAN */
@@ -1317,6 +1261,7 @@ static void handleKeys(void)
     }
 
     /* ---- Touche UP/DOWN ---- */
+/* ---- Touche UP/DOWN ---- */
     if (d) {
         if (g.showScan) {
             /* En mode SCAN, UP/DOWN ouvre l'affichage des messages */
@@ -1326,11 +1271,13 @@ static void handleKeys(void)
                 g.redraw |= REDRAW_ON;
             }
         } else {
-            /* En mode messages, UP/DOWN navigue */
+            /* En mode messages, UP/DOWN saute de 4 lignes */
             if (!g_hdr.count) return;
             g.hasUnread = false;     /* navigation => messages lus */
-            int nextTop = (int)g.top + d;
-            if (nextTop >= 0 && nextTop <= (int)g.lim) {
+            int nextTop = (int)g.top + d * 4;
+            if (nextTop < 0) nextTop = 0;
+            if (nextTop > (int)g.lim) nextTop = (int)g.lim;
+            if ((uint8_t)nextTop != g.top) {
                 g.top = (uint8_t)nextTop;
             } else {
                 int count = (int)g_hdr.count;
@@ -1348,6 +1295,7 @@ static void handleKeys(void)
     if (key == KEY_2) {
         g.cur = 0; g.nOk = 0; g.top = 0;
         g.nSync = 0; g.nHits = 0; g.nWords = 0;
+        g.msgChMask = 0;
         for (unsigned k = 0; k < NSL; k++) g_sl[k].ok = 0;
         g.hasUnread = false;
         pocsag_flash_wipe();
@@ -1424,17 +1372,21 @@ static void house(void){
 /* ============================================================
  * Écoute d'un canal
  * ============================================================ */
-static void listen(uint32_t dwell_ms){
+
+static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
     sl_t *sl = g_sl;
     int32_t box4[4] = {0, 0, 0, 0}, sum4 = 0, dc = (int32_t)(BIAS_CODE << 4);
     unsigned bi = 0;
     pocsag_memset(sl, 0, sizeof(g_sl));
-    for (unsigned k = 0; k < NSL; k++) {
+    const uint16_t baudA = g.baud;
+    const uint16_t baudB = (g.baud == BAUD_512) ? BAUD_1200 : BAUD_512;
+    for (unsigned k = 0; k < NSL_DUAL; k++) {
         sl_t *m = &sl[k];
-        m->num = (uint8_t)(2u + k);
+        m->num = (uint8_t)(2u + (k % NSL));
         m->word = HUNT;
-        m->step = (g.baud == BAUD_512) ? STEP_512 : STEP_1200;
-        m->dup  = (g.baud == BAUD_512) ? DUP_512  : DUP_1200;
+        const uint16_t b = (k < NSL) ? baudA : baudB;
+        m->step = (b == BAUD_512) ? STEP_512 : STEP_1200;
+        m->dup  = (b == BAUD_512) ? DUP_512  : DUP_1200;
     }
     g.sl = sl;
     uint16_t good = 0, bad = 0, q = 0;
@@ -1446,6 +1398,7 @@ static void listen(uint32_t dwell_ms){
     bool active = false;
     uint32_t next = pocsag_cycles_48mhz();
     uint16_t cnt = 0;
+    uint16_t lockedBaud = 0;
 
     g.busyFor = 0;
 
@@ -1453,21 +1406,39 @@ static void listen(uint32_t dwell_ms){
         while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {}
         next += CYC_PER_SAMPLE;
         g.n++;
+
         int32_t adc = pocsag_af_capture_sample();
-        dc += ((adc << 4) - dc) >> 7;   /* Convergence DC plus rapide (~13 ms) */
+        dc += ((adc << 4) - dc) >> 7;
         int32_t x = adc - (dc >> 4);
         sum4 += x - box4[bi & 3u];
         box4[bi & 3u] = x;
         bi = (bi + 1u) & 3u;
-        int32_t before = sl[0].rprev;
-        for (unsigned k = 0; k < NSL; k++) slice(&sl[k], sum4);
+
+        /* Surveille le slicer du baud verrouillé, ou celui du 1200 par défaut */
+        const uint16_t refBaud = lockedBaud ? lockedBaud : BAUD_1200;
+        const unsigned refIdx = (refBaud == BAUD_512)
+            ? ((baudA == BAUD_512) ? 0u : NSL)
+            : ((baudA == BAUD_1200) ? 0u : NSL);
+        int32_t before = sl[refIdx].rprev;
+
+        for (unsigned k = 0; k < NSL_DUAL; k++) slice(&sl[k], sum4);
 
         if (run < 255u) run++;
-        if (sl[0].rprev != before) {
-            const unsigned m = run & 7u, err = m <= 4u ? m : 8u - m;
-            if (run >= 6u && run <= 44u && err <= 1u) good++;
-            else bad++;
-            if (run >= 3u && run <= 44u && (m == 3u || m == 4u || m == 5u)) q++;
+        if (sl[refIdx].rprev != before) {
+            if (refBaud == BAUD_1200) {
+                const unsigned m = run & 7u;
+                const unsigned err = (m <= 4u) ? m : (8u - m);
+                if (run >= 6u && run <= 44u && err <= 1u) good++;
+                else bad++;
+                if (run >= 3u && run <= 44u && (m == 3u || m == 4u || m == 5u)) q++;
+            } else {
+                const unsigned spb = 19u;
+                const unsigned rem = run % spb;
+                const unsigned err = (rem <= spb / 2u) ? rem : (spb - rem);
+                if (run >= 14u && run <= 95u && err <= 2u) good++;
+                else bad++;
+                if (run >= 9u && run <= 95u && err <= 5u) q++;
+            }
             run = 0;
         }
 
@@ -1478,13 +1449,23 @@ static void listen(uint32_t dwell_ms){
             if (!active) {
                 houseLight();
             } else {
-                ledTick(); /* Évite les trous d'échantillonnage pendant le décodage actif */
+                ledTick();
             }
             if (g_pocsagScanStop) break;
         }
 
+        if (!lockedBaud) {
+            bool syncA = false, syncB = false;
+            for (unsigned k = 0; k < NSL; k++)
+                if (sl[k].word != HUNT) syncA = true;
+            for (unsigned k = NSL; k < NSL_DUAL; k++)
+                if (sl[k].word != HUNT) syncB = true;
+            if (syncA) lockedBaud = baudA;
+            else if (syncB) lockedBaud = baudB;
+        }
+
         bool inBatch = false;
-        for (unsigned k = 0; k < NSL; k++)
+        for (unsigned k = 0; k < NSL_DUAL; k++)
             if (sl[k].word != HUNT) inBatch = true;
         if (inBatch) lastBatch = g.n;
 
@@ -1497,7 +1478,8 @@ static void listen(uint32_t dwell_ms){
                 lastBatch = g.n;
             } else if (elapsed >= MS_SAMPLES(dwell_ms)) {
                 g.lastGood = good; g.lastBad = bad; g.lastQ = q;
-                return;
+                if (out_baud) *out_baud = 0;
+                return 0;
             }
             continue;
         }
@@ -1507,23 +1489,14 @@ static void listen(uint32_t dwell_ms){
             break;
         }
         if (elapsed >= MS_SAMPLES(POCSAG_MAX_RX_MS)) break;
-
-        if (cnt == 0) {
-            while ((int32_t)(pocsag_cycles_48mhz() - next) >= 0) {
-                next += CYC_PER_SAMPLE;
-                g.n++;
-                for (unsigned k = 0; k < NSL; k++) {
-                    if (sl[k].word == BATCH_WORDS) sl[k].excuse = 1;
-                    sl[k].phase += sl[k].step;
-                    if (sl[k].phase >= 65536) { sl[k].phase -= 65536; seqBit(&sl[k], 0); }
-                }
-            }
-        }
     }
-    for (unsigned k = 0; k < NSL; k++) {
+
+    for (unsigned k = 0; k < NSL_DUAL; k++) {
         closePage(&sl[k]);
         g.nWords += sl[k].ok;
     }
+    if (out_baud) *out_baud = lockedBaud;
+    return lockedBaud;
 }
 
 /* ============================================================
@@ -1620,10 +1593,8 @@ void APP_RunPocsagScan(void)
         uint32_t freq = pocsag_channel_freq_at(listIdx, i);
         if (!freq) continue;
 
-        /* Baud fixé par la modulation du canal (AM=512, FM=1200). */
-        uint8_t mod = pocsag_channel_mod_at(listIdx, i);
-        g.baud = (mod == MODULATION_AM) ? BAUD_512 : BAUD_1200;
-        pocsag_apply_baud();
+        /* Plus de sélection par modulation : le baud est détecté
+         * automatiquement dans listen(). g.baud sert de point de départ. */
 
         g.current_freq = freq;
         if (g.current_freq != tuned) {
@@ -1645,6 +1616,7 @@ void APP_RunPocsagScan(void)
         if (g.rssiFloorSet &&
             rssi <= (uint16_t)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN) {
             g.redraw |= REDRAW_ON;
+            houseLight();   /* réactivité clavier pendant le saut */
             continue;
         }
 
@@ -1653,7 +1625,9 @@ void APP_RunPocsagScan(void)
             dwell = POCSAG_DWELL_MAX_MS;
 
         const uint16_t before = g.nOk;
-        listen(dwell);
+        uint16_t detected = 0;
+        listen(dwell, &detected);
+        if (detected) g.baud = detected;   /* mémorise le baud trouvé */
         if (g.nOk != before) {
             g.cur = 0; g.top = 0;
             g_cur_valid = false;
