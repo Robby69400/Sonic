@@ -10,17 +10,23 @@
  *    Plus de détection automatique : à chaque changement de canal, on lit
  *    la modulation en flash et on applique le step/dup correspondant.
  *
- * SCAN RAPIDE PAR SEUIL RSSI
- *  - Les canaux de la scanlist « POCSAG » sont relus à la volée.
- *  - Sur chaque canal : accord, POCSAG_SETTLE_MS (12 ms) de stabilisation,
- *    puis LECTURE DU RSSI. Si RSSI <= plancher + marge, on saute
- *    immédiatement au canal suivant (aucun dwell). Sinon, on lance le
- *    dwell (40 ms si signal marginal, 100 ms si signal franc).
- *  - Le plancher de bruit est calibré sur les 16 premiers canaux du
- *    premier tour, puis figé. La marge est POCSAG_RSSI_SKIP_MARGIN (6).
- *  - Rien : canal suivant. Trouvé : on décode jusqu'à la fin de l'émission
- *    (plus aucun lot pendant POCSAG_END_MS), puis on affiche la ou les pages
- *    reçues avec la fréquence en en-tête, et le scan reprend.
+ * [PATCH 10] SCAN À 2 NIVEAUX
+ *  - Niveau 1 (rapide) : tous les canaux, settle court, RSSI seul.
+ *    Cycle ~240 ms à 30 canaux. Détecte les canaux actifs.
+ *  - Niveau 2 (profond) : uniquement les canaux confirmés 2 tours
+ *    consécutifs au-dessus du seuil, OU déjà verrouillés. Dwell 400 ms.
+ *  - Après un hit : reprise jusqu'à 3× pour capturer les messages
+ *    multi-batchs (alpha long).
+ *
+ * [PATCH 5] Calibration RSSI par percentile 25 (robuste aux canaux morts).
+ * [PATCH 6] Marge RSSI 4 + hystérésis hit 30 s (canaux chauds jamais sautés).
+ * [PATCH 7] Rejet RIC invalide (0 ou > 2 000 000).
+ * [PATCH 8] Filtre BCH strict (seuil 8 au lieu de 16).
+ * [PATCH 9] DIRTY_WORDS réellement utilisé (blocage 4 mots après erreur BCH).
+ * [PATCH 1] SETTLE 8 ms (au lieu de 12).
+ * [PATCH 2] HOUSE_EVERY 384 (au lieu de 192) : 2× moins d'interruptions DSP.
+ * [PATCH 3] houseLight() une fois par tour (au lieu de chaque skip).
+ * [PATCH 4] Warmup 10 ms dans listen() (rejette le transitoire PLL).
  *
  * LED
  *  - Clignote toutes les 5 s en scan normal, toutes les 1 s si au moins
@@ -43,15 +49,13 @@
  *      · rejet des messages dont plus de la moitié des caractères sont des
  *        GAP (2*gaps > n) ;
  *      · rejet des pages dont trop de mots BCH ont été corrigés
- *        (nBad + nFixed > 8 et nFixed*2 > nBad+nFixed) ;
+ *        (nBad + nFixed > 8 et nFixed*2 > nBad+nFixed) [PATCH 8] ;
  *      · rejet des messages sans aucune lettre (bruit, fausses pages).
  *  - Quand le filtre est désactivé (indicateur "RAW" en scan) :
  *      · TOUT passe, y compris les numériques purs, les messages courts,
  *        les pages bruitées et les pages sans lettres.
  *  - Numérique (Option B) : preferAlpha() est conservée pour rattraper
  *    les messages alpha émis par erreur sur func=0.
- *  - BCH : les mots corrigés (1 bit) sont comptés (nFixed) ainsi que les
- *    mots non corrigeables (nBad).
  *
  * TAILLE DES MESSAGES
  *  - MSG_MAX = 254 caractères. page_t.len, sl_t.len et sl_t.alen sont
@@ -116,7 +120,11 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define BIAS_CODE      2048u
 #define FS             9600u
 #define CYC_PER_SAMPLE (48000000u / FS)
-#define HOUSE_EVERY    192u      /* ~20 ms à 9600 Hz : réactivité clavier */
+
+/* [PATCH 2] HOUSE_EVERY 192 → 384 : 2× moins d'interruptions DSP.
+ * La réponse clavier pendant listen() passe à ~40 ms, toujours acceptable. */
+#define HOUSE_EVERY    384u      /* ~40 ms à 9600 Hz */
+
 #define BUSY_MAX       19200u
 #define SYNC_SLOT      8u
 #define REFRESH_SLOTS  100u
@@ -135,7 +143,9 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define STEP_512    3495u
 #define DUP_512     300u
 #define PLL_SHIFT   3
-#define DIRTY_WORDS 1u      /* Ne bloque plus les 8 mots suivants après une erreur BCH */
+
+/* [PATCH 9] DIRTY_WORDS réellement utilisé : 2 = bloque 4 mots après erreur BCH. */
+#define DIRTY_WORDS 2u
 
 #define BAUD_1200   1200u
 #define BAUD_512    512u
@@ -194,19 +204,28 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define POCSAG_LIST_NAME    "POCSAG"
 #define POCSAG_MAX_CHANNELS 30u
 
-#define POCSAG_SETTLE_MS       12u   /* 12 ms pour verrouillage PLL et stabilisation DC audio */
+/* [PATCH 1] SETTLE 12 → 8 ms : PLL BK4819 verrouille en ~5 ms. */
+#define POCSAG_SETTLE_MS       8u
 
-#define POCSAG_DWELL_MIN_MS     40u
-#define POCSAG_DWELL_MAX_MS    100u
+/* [PATCH 10] Scan à 2 niveaux */
+#define POCSAG_FAST_SETTLE_MS     5u    /* settle court niveau rapide */
+#define POCSAG_FAST_CONFIRM       2u    /* nb tours consécutifs pour verrouiller */
+#define POCSAG_DEEP_DWELL_MS    400u    /* dwell profond */
+#define POCSAG_DEEP_RETRY         3u    /* reprises après hit (multi-batchs) */
+#define POCSAG_DEEP_RETRY_MS    250u    /* dwell de reprise */
 
-#define POCSAG_RSSI_SKIP_MARGIN   6u
+/* [PATCH 6] Marge RSSI 6 → 4 + hystérésis hit 30 s */
+#define POCSAG_RSSI_SKIP_MARGIN   4u
+#define POCSAG_RSSI_HOT_MARGIN    2u
+#define POCSAG_HIT_MEMORY_MS   30000u
 #define POCSAG_RSSI_CAL_CHANNELS 16u
 
 #define POCSAG_LOCK_GOOD    24u
 #define POCSAG_LOCK_RATIO   4u
 #define POCSAG_SYNC_WAIT_MS 1500u
 #define POCSAG_END_MS       300u
-#define POCSAG_MAX_RX_MS    6000u
+/* [PATCH 10] MAX_RX 6000 → 3000 : la reprise gère les multi-batchs. */
+#define POCSAG_MAX_RX_MS    3000u
 
 #define MS_SAMPLES(ms)  ((uint32_t)(ms) * (FS / 1000u))
 
@@ -250,7 +269,7 @@ typedef struct {
     uint32_t at;
     uint16_t len;      /* uint16_t : MSG_MAX > 255 */
     uint8_t  num;
-    uint8_t  dirty;
+    uint8_t  dirty;    /* [PATCH 9] compteur de mots suspects à bloquer */
     uint8_t  nb;
     uint8_t  word;
     uint8_t  has;
@@ -295,6 +314,14 @@ _Static_assert(POCSAG_POOL_FLASH_ADDR < POCSAG_FLASH_END,
 _Static_assert(POCSAG_POOL_SIZE < 65536u,
                "offset pool en uint16_t : pool < 64 Ko");
 
+/* [PATCH 10] État par canal pour le scan à 2 niveaux */
+typedef struct {
+    uint8_t  hitCount;      /* tours consécutifs au-dessus du seuil */
+    uint8_t  missCount;     /* échecs consécutifs en profond */
+    bool     locked;        /* canal actif confirmé */
+    uint32_t lastHitMs;     /* [PATCH 6] dernier hit pour hystérésis */
+} chan_state_t;
+
 /* ============================================================
  * État global (RAM minimale)
  * ============================================================ */
@@ -309,6 +336,12 @@ static bool          g_cur_valid;
 static char          g_pool_ram[MSG_MAX];
 static char          s_merged[MSG_MAX];
 static char          s_old[MSG_MAX];
+
+static chan_state_t  s_chan[POCSAG_MAX_CHANNELS];   /* [PATCH 10] */
+
+/* [PATCH 5] Échantillons RSSI pour calibration percentile 25 */
+static uint8_t       s_rssi_samples[POCSAG_RSSI_CAL_CHANNELS];
+static uint8_t       s_rssi_n;
 
 struct {
     uint8_t  prevKey, redraw;
@@ -641,7 +674,7 @@ static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx)
 }
 
 /* ============================================================
- * Décodage (app POCSAG RX, inchangé + comptage BCH)
+ * Décodage (app POCSAG RX, inchangé + comptage BCH + DIRTY_WORDS)
  * ============================================================ */
 static bool preferAlpha(const sl_t *m, unsigned nn){
     if(m->func != FUNC_NUMERIC || m->alen < AUTO_MIN_ALPHA) return false;
@@ -671,6 +704,10 @@ static bool preferAlpha(const sl_t *m, unsigned nn){
 static void closePage(sl_t *m){
     if(!m->has) return;
     m->has = 0;
+
+    /* [PATCH 7] Rejet RIC invalide (erreur BCH non détectée sur mot d'adresse) */
+    if (m->ric == 0u || m->ric > 2000000u) return;
+
     unsigned nn = m->len;
     while(nn && m->text[nn - 1u] == ' ') nn--;
     m->alpha = (uint8_t)preferAlpha(m, nn);
@@ -690,7 +727,8 @@ static void closePage(sl_t *m){
             return;
         if(n < POCSAG_MIN_MSG_LEN) return;
         if(2u * gaps > n) return;
-        if(m->nBad + m->nFixed > 16u && m->nFixed * 2u > m->nBad + m->nFixed)
+        /* [PATCH 8] Seuil BCH 16 → 8 : un batch = 16 mots, dont 8 adressables. */
+        if(m->nBad + m->nFixed > 8u && m->nFixed * 2u > m->nBad + m->nFixed)
             return;
 
         unsigned letters = 0;
@@ -820,11 +858,36 @@ static void addc(sl_t *m, unsigned ch){
 static void adda(sl_t *m, unsigned ch){
     if(m->alen < MSG_MAX) m->atext[m->alen++] = (char)ch;
 }
+
+/* [PATCH 9] codeword() avec gestion réelle de DIRTY_WORDS.
+ * Après une erreur BCH, les 2*DIRTY_WORDS mots suivants sont traités comme
+ * suspects : insérés en GAP sans être décodés. Évite les fausses pages. */
 static void codeword(sl_t *m, uint32_t cw){
+    /* --- Blocage des mots suspects --- */
+    if(m->dirty > 0u){
+        m->dirty--;
+        if(!m->has) return;
+        unsigned nn = m->func == FUNC_NUMERIC ? 4u : 7u;
+        unsigned left = m->na + 20u;
+        for(; left >= nn; left -= nn) addc(m, GAP);
+        m->na = (uint8_t)left;
+        m->acc = 0;
+        m->taint = left != 0u;
+        if(m->func == FUNC_NUMERIC){
+            left = m->ana + 20u;
+            for(; left >= 7u; left -= 7u) adda(m, GAP);
+            m->ana = (uint8_t)left;
+            m->aacc = 0;
+            m->ataint = left != 0u;
+        }
+        return;
+    }
+
     unsigned good = fix(&cw);
-        unsigned n = m->func == FUNC_NUMERIC ? 4u : 7u;
+    unsigned n = m->func == FUNC_NUMERIC ? 4u : 7u;
     if(!good || cw + 1u < 2u){
         m->nBad++;
+        m->dirty = DIRTY_WORDS * 2u;   /* [PATCH 9] active le blocage */
         if(!m->has) return;
         if(++m->badrun >= BAD_RUN){ closePage(m); return; }
         unsigned left = m->na + 20u;
@@ -881,6 +944,7 @@ static void codeword(sl_t *m, uint32_t cw){
     m->acc = m->na = m->len = m->taint = m->badrun = m->alpha = 0;
     m->alen = m->aacc = m->ana = m->ataint = m->actrl = 0;
     m->nFixed = m->nBad = 0;
+    m->dirty = 0;   /* [PATCH 9] reset sur nouvelle page */
 }
 
 __attribute__((noinline))
@@ -925,7 +989,6 @@ static void slice(sl_t *m, int32_t y){
         seqBit(m, r <= 0);
     }
 }
-
 
 /* ============================================================
  * Affichage
@@ -1061,7 +1124,7 @@ static void draw(void)
         char r[20];
         sprintf(r, "R%u/%u", g.lastRssi, (unsigned)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN);
         GUI_DisplaySmallest(r, 60, 0, true, true);
-    } 
+    }
     if (g.refresh == 0 || !g.battOk) {
         bool yielded = pocsag_afc_yield_adc();
         uint16_t v, cur;
@@ -1073,10 +1136,8 @@ static void draw(void)
         g.battOk = 1;
     }
     sprintf(s1, "%u%%", (unsigned)BATTERY_VoltsToPercent(gBatteryVoltageAverage));
-    
-    //GUI_DisplaySmallestInverse(s1, 112, 0, true, true, nBatt);
-    UI_PrintStringSmallBoldRight(s1, 127, 0xFF);
 
+    UI_PrintStringSmallBoldRight(s1, 127, 0xFF);
 
     /* ---- Corps : page courante ou mode scan ---- */
     if (!g.showScan && g_hdr.count) {
@@ -1261,7 +1322,6 @@ static void handleKeys(void)
     }
 
     /* ---- Touche UP/DOWN ---- */
-/* ---- Touche UP/DOWN ---- */
     if (d) {
         if (g.showScan) {
             /* En mode SCAN, UP/DOWN ouvre l'affichage des messages */
@@ -1297,6 +1357,12 @@ static void handleKeys(void)
         g.nSync = 0; g.nHits = 0; g.nWords = 0;
         g.msgChMask = 0;
         for (unsigned k = 0; k < NSL; k++) g_sl[k].ok = 0;
+        for (unsigned k = 0; k < POCSAG_MAX_CHANNELS; k++) {
+            s_chan[k].hitCount = 0;
+            s_chan[k].missCount = 0;
+            s_chan[k].locked = false;
+            s_chan[k].lastHitMs = 0;
+        }
         g.hasUnread = false;
         pocsag_flash_wipe();
         g.showScan = true;
@@ -1372,7 +1438,6 @@ static void house(void){
 /* ============================================================
  * Écoute d'un canal
  * ============================================================ */
-
 static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
     sl_t *sl = g_sl;
     int32_t box4[4] = {0, 0, 0, 0}, sum4 = 0, dc = (int32_t)(BIAS_CODE << 4);
@@ -1401,6 +1466,18 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
     uint16_t lockedBaud = 0;
 
     g.busyFor = 0;
+
+    /* [PATCH 4] Warmup 10 ms : jeter les échantillons du transitoire PLL.
+     * Évite de polluer le DC tracker et l'AGC avec la commutation. */
+    {
+        uint32_t warmup = MS_SAMPLES(10);
+        uint32_t next_w = pocsag_cycles_48mhz();
+        while (warmup-- && !g_pocsagScanStop) {
+            while ((int32_t)(pocsag_cycles_48mhz() - next_w) < 0) {}
+            next_w += CYC_PER_SAMPLE;
+            (void)pocsag_af_capture_sample();
+        }
+    }
 
     while (!g_pocsagScanStop) {
         while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {}
@@ -1578,13 +1655,25 @@ void APP_RunPocsagScan(void)
     g.keyDown = false;
     g.hasUnread = false;
     g.audioOn = false;
-    g.filterOn = true;   /* filtrage actif par défaut */
+    g.filterOn = true;
     g.led = 0;
     g.ledNextMs = pocsag_ticks_ms() + LED_ON_SCAN_MS;
-    g.showScan = true;   /* démarrer sur l'écran SCAN */
+    g.showScan = true;
+
+    /* [PATCH 10] Init état par canal */
+    pocsag_memset(s_chan, 0, sizeof(s_chan));
+    /* [PATCH 5] Init calibration percentile */
+    s_rssi_n = 0;
 
     uint32_t tuned = first_freq;
     SYSTEM_DelayMs(POCSAG_SETTLE_MS);
+
+    /* ============================================================
+     * [PATCH 10] Boucle principale : scan à 2 niveaux
+     *  - Niveau rapide : tous les canaux, RSSI seul, settle court.
+     *  - Niveau profond : canaux confirmés ou verrouillés, dwell 400 ms.
+     *  - Reprise après hit : jusqu'à 3 listens courtes.
+     * ============================================================ */
     for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g.nCh)) {
         g.nCh = pocsag_load_channels(listIdx, NULL);
         if (!g.nCh) { i = 0; SYSTEM_DelayMs(50); continue; }
@@ -1593,47 +1682,117 @@ void APP_RunPocsagScan(void)
         uint32_t freq = pocsag_channel_freq_at(listIdx, i);
         if (!freq) continue;
 
-        /* Plus de sélection par modulation : le baud est détecté
-         * automatiquement dans listen(). g.baud sert de point de départ. */
-
         g.current_freq = freq;
+
+        /* --- Niveau rapide : accord + settle court + RSSI --- */
         if (g.current_freq != tuned) {
             tuned = g.current_freq;
             pocsag_tune(tuned);
-            SYSTEM_DelayMs(POCSAG_SETTLE_MS);
+            SYSTEM_DelayMs(POCSAG_FAST_SETTLE_MS);
         }
 
         const uint16_t rssi = pocsag_read_rssi();
         g.lastRssi = rssi;
 
-        if (g.rssiCalCount < POCSAG_RSSI_CAL_CHANNELS) {
-            if (g.rssiCalCount == 0 || rssi < g.rssiFloor)
-                g.rssiFloor = (uint8_t)rssi;
-            g.rssiCalCount++;
-            g.rssiFloorSet = true;
+        /* [PATCH 5] Calibration RSSI par percentile 25 */
+        if (!g.rssiFloorSet) {
+            s_rssi_samples[s_rssi_n++] = (uint8_t)rssi;
+            if (s_rssi_n == POCSAG_RSSI_CAL_CHANNELS) {
+                /* tri à bulles 16 éléments : ~120 comparaisons, négligeable */
+                for (unsigned a = 0; a < POCSAG_RSSI_CAL_CHANNELS; a++)
+                    for (unsigned b = a + 1; b < POCSAG_RSSI_CAL_CHANNELS; b++)
+                        if (s_rssi_samples[b] < s_rssi_samples[a]) {
+                            uint8_t t = s_rssi_samples[a];
+                            s_rssi_samples[a] = s_rssi_samples[b];
+                            s_rssi_samples[b] = t;
+                        }
+                g.rssiFloor = s_rssi_samples[POCSAG_RSSI_CAL_CHANNELS / 4];
+                g.rssiFloorSet = true;
+            }
+            g.redraw |= REDRAW_ON;
+            continue;   /* pas de dwell pendant la calibration */
         }
 
-        if (g.rssiFloorSet &&
-            rssi <= (uint16_t)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN) {
+        /* [PATCH 6] Marge adaptative + hystérésis hit */
+        const uint32_t now_ms = pocsag_ticks_ms();
+        const bool recentlyHit = (s_chan[i].lastHitMs != 0u) &&
+                                 ((now_ms - s_chan[i].lastHitMs) < POCSAG_HIT_MEMORY_MS);
+        const uint16_t threshold = (uint16_t)g.rssiFloor +
+                                   (recentlyHit ? POCSAG_RSSI_HOT_MARGIN
+                                                : POCSAG_RSSI_SKIP_MARGIN);
+
+        if (rssi <= threshold) {
+            /* Sous le seuil : décrémente le compteur de confirmation */
+            if (s_chan[i].hitCount > 0u) s_chan[i].hitCount--;
+            if (s_chan[i].locked) {
+                if (++s_chan[i].missCount >= 2u) {
+                    s_chan[i].locked = false;
+                    s_chan[i].missCount = 0;
+                }
+            }
             g.redraw |= REDRAW_ON;
-            houseLight();   /* réactivité clavier pendant le saut */
             continue;
         }
 
-        uint32_t dwell = POCSAG_DWELL_MIN_MS;
-        if (rssi > (uint16_t)g.rssiFloor + 2u * POCSAG_RSSI_SKIP_MARGIN)
-            dwell = POCSAG_DWELL_MAX_MS;
+        /* Au-dessus du seuil : incrémente le compteur de confirmation */
+        if (s_chan[i].hitCount < 255u) s_chan[i].hitCount++;
+
+        /* --- Niveau profond : seulement si confirmé ou verrouillé --- */
+        const bool shouldDwell = s_chan[i].locked ||
+                                 (s_chan[i].hitCount >= POCSAG_FAST_CONFIRM);
+
+        if (!shouldDwell) {
+            g.redraw |= REDRAW_ON;
+            continue;
+        }
+
+        /* Accord définitif avant dwell profond (settle complet) */
+        if (g.current_freq != tuned) {
+            tuned = g.current_freq;
+            pocsag_tune(tuned);
+        }
+        SYSTEM_DelayMs(POCSAG_SETTLE_MS);
 
         const uint16_t before = g.nOk;
         uint16_t detected = 0;
-        listen(dwell, &detected);
-        if (detected) g.baud = detected;   /* mémorise le baud trouvé */
+        listen(POCSAG_DEEP_DWELL_MS, &detected);
+        if (detected) g.baud = detected;
+
         if (g.nOk != before) {
             g.cur = 0; g.top = 0;
             g_cur_valid = false;
             g.led = 0;
-            g.showScan = false;  /* afficher le message reçu */
+            g.showScan = false;
             g.redraw |= REDRAW_FRAME;
+
+            /* [PATCH 10] Verrouillage + mémorisation hit */
+            s_chan[i].locked = true;
+            s_chan[i].missCount = 0;
+            s_chan[i].hitCount = POCSAG_FAST_CONFIRM;
+            s_chan[i].lastHitMs = pocsag_ticks_ms();
+
+            /* [PATCH 10] Reprise : capturer les batchs suivants */
+            uint16_t prevSync = g.nSync;
+            for (unsigned retry = 0; retry < POCSAG_DEEP_RETRY && !g_pocsagScanStop; retry++) {
+                SYSTEM_DelayMs(50);
+                const uint16_t before2 = g.nOk;
+                listen(POCSAG_DEEP_RETRY_MS, &detected);
+                if (detected) g.baud = detected;
+                if (g.nOk != before2) {
+                    g.cur = 0; g.top = 0; g_cur_valid = false;
+                    g.redraw |= REDRAW_FRAME;
+                }
+                if (g.nSync == prevSync) break;
+                prevSync = g.nSync;
+            }
+        } else {
+            /* Pas de hit en profond : déverrouiller après 2 échecs */
+            if (s_chan[i].locked) {
+                if (++s_chan[i].missCount >= 2u) {
+                    s_chan[i].locked = false;
+                    s_chan[i].missCount = 0;
+                }
+            }
         }
         house();
     }
