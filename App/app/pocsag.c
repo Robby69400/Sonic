@@ -275,7 +275,6 @@ static page_t        g_cur_page;
 static bool          g_cur_valid;
 
 static char          s_buf[MSG_MAX];
-static char          s_old[MSG_MAX];
 
 static seen_t        g_seen[SEEN_SLOTS];
 static pocsag_name_t g_names[POCSAG_NAMES];
@@ -958,6 +957,26 @@ static void storeNewPage(const sl_t *m, const uint8_t *t, unsigned n, uint8_t lo
     pocsag_hdr_flush();
 }
 
+/* Fusionne s_buf[0..out_len-1] avec l'ancien texte en flash par fenêtres de 32 octets */
+static void mergeWithFlash(uint16_t old_off, unsigned old_len, unsigned new_len, unsigned out_len) {
+    char chunk[32];
+    unsigned pos = 0;
+    while (pos < out_len && pos < old_len) {
+        unsigned take = out_len - pos;
+        if (take > old_len - pos) take = old_len - pos;
+        if (take > sizeof(chunk)) take = sizeof(chunk);
+        pocsag_pool_read((uint16_t)((old_off + pos) % POCSAG_POOL_SIZE), chunk, take);
+        for (unsigned i = 0; i < take; i++) {
+            unsigned idx = pos + i;
+            if (chunk[i] != '?' && (uint8_t)chunk[i] != GAP) {
+                if (g.mikeMode || idx >= new_len || s_buf[idx] == '?')
+                    s_buf[idx] = chunk[i];
+            }
+        }
+        pos += take;
+    }
+}
+
 static void closePage(sl_t *m) {
     if (!m->has) return;
     m->has = 0;
@@ -1061,10 +1080,7 @@ static void closePage(sl_t *m) {
                 return;
             }
 
-            pocsag_pool_read(q.offset, s_old, n);
-            for (unsigned i = 0; i < n; i++)
-                if (i < q.len && s_old[i] != '?' && (uint8_t)s_old[i] != GAP)
-                    s_buf[i] = s_old[i];
+            mergeWithFlash(q.offset, q.len, n, n);
             pocsag_pool_write(q.offset, s_buf, n);
             if (n > q.len) q.len = (uint16_t)n;
             pocsag_page_store_phys(pocsag_phys(j), &q);
@@ -1079,14 +1095,7 @@ static void closePage(sl_t *m) {
             for (unsigned i = 0; i < out_len; i++)
                 s_buf[i] = (i < n && (uint8_t)t[i] != GAP) ? (char)t[i] : '?';
 
-            unsigned rn = (q.len < out_len) ? q.len : out_len;
-            pocsag_pool_read(q.offset, s_old, rn);
-            for (unsigned i = 0; i < rn; i++) {
-                if (s_old[i] != '?' && (uint8_t)s_old[i] != GAP) {
-                    if (i >= n || s_buf[i] == '?')
-                        s_buf[i] = s_old[i];
-                }
-            }
+            mergeWithFlash(q.offset, q.len, n, out_len);
 
             if (PAGE_GET_ALPHA(&q) != m->alpha && !m->alpha) return;
             if (m->alpha) page_set_alpha(&q, 1);
@@ -1415,7 +1424,7 @@ static void draw(void) {
     }
 
     if (g.mikeMode) {
-        UI_PrintStringSmallBold("M", 86, 0, 0xFF);
+        UI_PrintStringSmallBold("M", 96, 0, 0xFF);
     }
 
     if (g.refresh == 0 || !g.battOk) {
@@ -1614,32 +1623,21 @@ static void handleKeys(void) {
         } else {
             if (!g_hdr.count) return;
             g.hasUnread = false;
-            if (g.mikeMode) {
-                int nextTop = (int)g.top + d;
-                if (nextTop >= 0 && nextTop <= (int)g.lim) {
-                    g.top = (uint8_t)nextTop;
-                } else {
-                    int count = (int)g_hdr.count;
-                    int nc = ((int)g.cur + d) % count;
-                    if (nc < 0) nc += count;
-                    g.cur = (uint16_t)nc;
-                    g.top = 0;
-                    g_cur_valid = false;
-                }
-            } else {
-                int nextTop = (int)g.top + d * 4;
+            int stepTop = g.mikeMode ? d : (d * 4);
+            int nextTop = (int)g.top + stepTop;
+            if (!g.mikeMode) {
                 if (nextTop < 0) nextTop = 0;
                 if (nextTop > (int)g.lim) nextTop = (int)g.lim;
-                if ((uint8_t)nextTop != g.top) {
-                    g.top = (uint8_t)nextTop;
-                } else {
-                    int count = (int)g_hdr.count;
-                    int nc = ((int)g.cur + d) % count;
-                    if (nc < 0) nc += count;
-                    g.cur = (uint16_t)nc;
-                    g.top = 0;
-                    g_cur_valid = false;
-                }
+            }
+            if (nextTop >= 0 && nextTop <= (int)g.lim) {
+                g.top = (uint8_t)nextTop;
+            } else {
+                int count = (int)g_hdr.count;
+                int nc = ((int)g.cur + d) % count;
+                if (nc < 0) nc += count;
+                g.cur = (uint16_t)nc;
+                g.top = 0;
+                g_cur_valid = false;
             }
         }
         return;
