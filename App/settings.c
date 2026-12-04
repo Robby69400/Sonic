@@ -430,7 +430,7 @@ void SETTINGS_FactoryReset(bool bIsAll)
     gScheduleVfoSave = true;
     
     SETTINGS_SaveVfoIndicesFlush();
-#if !defined(ENABLE_POCSAG) && !defined(ENABLE_FLEX)
+#if !defined(ENABLE_POCSAG)
     ClearSettings();
 #endif
 }

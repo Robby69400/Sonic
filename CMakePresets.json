@@ -85,7 +85,6 @@
       "cacheVariables": {
         "ENABLE_1024": true,
         "ENABLE_USB": true,
-        "ENABLE_FLEX": true,
         "EDITION_STRING": "Flex"
       }
     },

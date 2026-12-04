@@ -1,8 +1,8 @@
-#if defined(ENABLE_POCSAG) || defined(ENABLE_FLEX)
+#if defined(ENABLE_POCSAG)
 #include <stdbool.h>
 #include <string.h>
 #include "app/pocsag.h"
-#include "app/flex.h"
+
 #include "app/spectrum.h"
 Mode Spectrum_state;
 
@@ -13,10 +13,6 @@ void APP_RunSpectrum(void)
     while (!g_pocsagScanStop) {APP_RunPocsagScan();}
 #endif
 
-#ifdef ENABLE_FLEX
-    g_flexScanStop = false;
-    while (!g_flexScanStop) {APP_RunFlexScan();}
-#endif
 }
 
 #else

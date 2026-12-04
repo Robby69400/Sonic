@@ -93,6 +93,17 @@
  *            * alterne noms/fréquences en scan · 2 efface les pages ·
  *            1 bascule l'audio RX · 4 active/désactive le filtrage.
  *  - La scanlist « POCSAG » est plafonnée à POCSAG_MAX_CHANNELS (30).
+ *
+ * RÉACTIVITÉ CLAVIER (patch)
+ *  - handleKeys() est appelé tous les KEY_SCAN_EVERY (32) échantillons
+ *    (~3.3 ms à 9600 Hz) directement dans la boucle de listen(), y compris
+ *    dans l'attente active du prochain échantillon.
+ *  - ledTick()/backlightTick() restent à HOUSE_EVERY (192) ~20 ms.
+ *  - Un draw() est déclenché dès qu'une touche a marqué g.redraw, même en
+ *    plein listen(), pour un retour visuel immédiat.
+ *  - SYSTEM_DelayMs(POCSAG_SETTLE_MS) est remplacé par pocsag_settle(),
+ *    qui scrute le clavier pendant l'attente.
+ *  - KEY_DEBOUNCE_MAX_MS réduit de 100 à 40 ms (relâchement plus rapide).
  */
 
 #ifdef ENABLE_POCSAG
@@ -132,7 +143,12 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define BIAS_CODE      2048u
 #define FS             9600u
 #define CYC_PER_SAMPLE (48000000u / FS)
-#define HOUSE_EVERY    192u      /* ~20 ms à 9600 Hz : réactivité clavier */
+
+/* Scrutation clavier rapide (~3.3 ms à 9600 Hz) */
+#define KEY_SCAN_EVERY 32u
+/* Scrutation LED/backlight (~20 ms) */
+#define HOUSE_EVERY    192u
+
 #define BUSY_MAX       19200u
 #define SYNC_SLOT      8u
 #define REFRESH_SLOTS  100u
@@ -215,7 +231,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 /* Répétition touches UP/DOWN, en millisecondes réelles. */
 #define KEY_REPEAT_DELAY_MS   320u
 #define KEY_REPEAT_PERIOD_MS   85u
-#define KEY_DEBOUNCE_MAX_MS   100u  /* tolérance KEY_INVALID (rebond) */
+#define KEY_DEBOUNCE_MAX_MS    40u  /* tolérance KEY_INVALID (rebond) — réduit de 100 à 40 ms */
 
 /* LED */
 #define LED_ON_SCAN_MS        200u   /* 200 ms allumée en scan */
@@ -1533,12 +1549,13 @@ static void backlightTick(void){
     }
 }
 
-static void houseLight(void){
-    handleKeys();
+/* houseSlow : LED + backlight, appelé toutes les ~20 ms */
+static void houseSlow(void){
     ledTick();
     backlightTick();
 }
 
+/* house : rafraîchissement écran, appelé hors acquisition */
 static void house(void){
     handleKeys();
     ledTick();
@@ -1552,6 +1569,15 @@ static void house(void){
     draw();
     ST7565_BlitStatusLine();
     ST7565_BlitFullScreen();
+}
+
+/* Attente scrutable pendant POCSAG_SETTLE_MS (remplace SYSTEM_DelayMs). */
+static void pocsag_settle(void){
+    const uint32_t t0 = pocsag_ticks_ms();
+    while ((uint32_t)(pocsag_ticks_ms() - t0) < POCSAG_SETTLE_MS) {
+        handleKeys();
+        if (g_pocsagScanStop) return;
+    }
 }
 
 /* ============================================================
@@ -1583,12 +1609,24 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
     bool active = false;
     uint32_t next = pocsag_cycles_48mhz();
     uint16_t cnt = 0;
+    uint16_t keyCnt = 0;              /* scrutation clavier rapide */
     uint16_t lockedBaud = 0;
 
     g.busyFor = 0;
 
     while (!g_pocsagScanStop) {
-        while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {}
+        while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {
+            /* Scrutation clavier dans l'attente active du prochain échantillon.
+             * Un handleKeys() complet est plus léger que pocsag_af_capture_sample(),
+             * donc le budget 48 MHz reste largement respecté. On limite la fréquence
+             * via un compteur local pour ne pas saturer le bus clavier. */
+            if (++keyCnt >= KEY_SCAN_EVERY) {
+                keyCnt = 0;
+                handleKeys();
+                if (g_pocsagScanStop) break;
+            }
+        }
+        if (g_pocsagScanStop) break;
         next += CYC_PER_SAMPLE;
         g.n++;
 
@@ -1626,16 +1664,22 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
             run = 0;
         }
 
-        if (cnt < HOUSE_EVERY) {
-            cnt++;
-        } else {
+        /* LED + backlight à ~20 ms (lent) */
+        if (++cnt >= HOUSE_EVERY) {
             cnt = 0;
-            if (!active) {
-                houseLight();
-            } else {
-                ledTick();
-            }
-            if (g_pocsagScanStop) break;
+            houseSlow();
+        }
+
+        /* draw() seulement si une touche a marqué g.redraw.
+         * On le fait hors de l'attente active pour ne pas perturber
+         * l'échantillonnage audio, mais l'utilisateur vient d'appuyer :
+         * une micro-coupure est acceptable. */
+        if (g.redraw) {
+            g.redraw = 0;
+            g.refresh = 0;
+            draw();
+            ST7565_BlitStatusLine();
+            ST7565_BlitFullScreen();
         }
 
         if (!lockedBaud) {
@@ -1773,7 +1817,8 @@ void APP_RunPocsagScan(void)
     pocsag_memset(g_seen, 0, sizeof(g_seen));
 
     uint32_t tuned = first_freq;
-    SYSTEM_DelayMs(POCSAG_SETTLE_MS);
+    pocsag_settle();   /* remplace SYSTEM_DelayMs(POCSAG_SETTLE_MS) */
+
     for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g.nCh)) {
         /* MODIF : recharge le cache seulement si la liste a pu changer */
         uint16_t oldN = g.nCh;
@@ -1789,7 +1834,7 @@ void APP_RunPocsagScan(void)
         if (g.current_freq != tuned) {
             tuned = g.current_freq;
             pocsag_tune(tuned);
-            SYSTEM_DelayMs(POCSAG_SETTLE_MS);
+            pocsag_settle();   /* remplace SYSTEM_DelayMs(POCSAG_SETTLE_MS) */
         }
 
         const uint16_t rssi = pocsag_read_rssi();
@@ -1805,7 +1850,10 @@ void APP_RunPocsagScan(void)
         if (g.rssiFloorSet &&
             rssi <= (uint16_t)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN) {
             g.redraw |= REDRAW_ON;
-            houseLight();
+            /* houseSlow au lieu de houseLight : le clavier est déjà scruté
+             * à ~3.3 ms en listen(), mais ici on est hors listen().
+             * On garde handleKeys via house() pour rafraîchir l'écran. */
+            house();
             continue;
         }
 
