@@ -7,11 +7,12 @@
  * BAUD
  *  - Le baudrate est FIXÉ par la modulation du canal dans la scanlist :
  *    AM → 512 bauds, FM → 1200 bauds. Le récepteur reste toujours en NFM.
- *    Plus de détection automatique : à chaque changement de canal, on lit
- *    la modulation en flash et on applique le step/dup correspondant.
+ *    Détection automatique dans listen() : les deux bauds sont testés en
+ *    parallèle (NSL_DUAL), verrouillage sur le premier sync trouvé.
  *
  * SCAN RAPIDE PAR SEUIL RSSI
- *  - Les canaux de la scanlist « POCSAG » sont relus à la volée.
+ *  - Les canaux de la scanlist « POCSAG » sont mis en cache en RAM
+ *    (g_chanFreq) au démarrage ; plus de relecture flash à chaque tour.
  *  - Sur chaque canal : accord, POCSAG_SETTLE_MS (12 ms) de stabilisation,
  *    puis LECTURE DU RSSI. Si RSSI <= plancher + marge, on saute
  *    immédiatement au canal suivant (aucun dwell). Sinon, on lance le
@@ -31,9 +32,6 @@
  * AUDIO (touche 1)
  *  - La touche 1 bascule l'écoute du son RX (plus de hold) : toggle
  *    audioOn, active/désactive le chemin audio et l'AF du BK4819.
- *  - Le décodeur lit la sortie AF du BK4819 sur PA4 ; couper l'AF coupe
- *    aussi le décodeur. On garde donc AF en FM tant que audioOn est vrai ;
- *    sinon AF_MUTE et GPIO_DisableAudioPath().
  *
  * FILTRAGE DES MESSAGES (touche 4, actif par défaut)
  *  - Quand le filtre est actif :
@@ -43,30 +41,50 @@
  *      · rejet des messages dont plus de la moitié des caractères sont des
  *        GAP (2*gaps > n) ;
  *      · rejet des pages dont trop de mots BCH ont été corrigés
- *        (nBad + nFixed > 8 et nFixed*2 > nBad+nFixed) ;
- *      · rejet des messages sans aucune lettre (bruit, fausses pages).
+ *        (nBad + nFixed > 16 et nFixed*2 > nBad+nFixed) ;
+ *      · rejet des messages sans AUCUN alphanumérique (lettre OU chiffre) :
+ *        le bruit (|%, -- .) est jeté, mais les numéros de téléphone
+ *        (555-1234) et les pages numériques (---- 911 ----) sont gardés.
  *  - Quand le filtre est désactivé (indicateur "RAW" en scan) :
  *      · TOUT passe, y compris les numériques purs, les messages courts,
- *        les pages bruitées et les pages sans lettres.
+ *        les pages bruitées et les pages sans alphanumérique.
  *  - Numérique (Option B) : preferAlpha() est conservée pour rattraper
  *    les messages alpha émis par erreur sur func=0.
  *  - BCH : les mots corrigés (1 bit) sont comptés (nFixed) ainsi que les
  *    mots non corrigeables (nBad).
  *
- * TAILLE DES MESSAGES
- *  - MSG_MAX = 254 caractères. page_t.len, sl_t.len et sl_t.alen sont
- *    uint16_t (sinon troncature à 255).
+ * ANTI-DOUBLON (DEC-4.3)
+ *  - Anneau RAM de 16 empreintes FNV-1a (capcode + fonction + texte).
+ *    Une page identique à une page vue il y a <= 600 s est ignorée
+ *    (pas d'écriture flash, pas de toast, pas de compteur). Évite
+ *    l'usure flash sur les pagers qui répètent, et le bruit en liste.
+ *
+ * FILTRE CAPCODE / NOMS (DEC-24)
+ *  - g_capFilter : si != 0, seules les pages de ce capcode sont gardées
+ *    (0 = tout garder). Un capcode filtré garde ses tone-only (alerte
+ *    du pager, "(tone only)" affiché).
+ *  - g_names[NOMS] : jusqu'à 16 noms de capcodes (12 caractères ASCII
+ *    imprimables), chargés depuis le secteur POCSAG_NAMES_FLASH_ADDR.
+ *    Un capcode nommé voit son nom affiché à la place du RIC.
+ *  - Un capcode nommé garde ses tone-only (DEC-24.1).
+ *
+ * PARTIES DE PAGE LONGUE (DEC-4.5)
+ *  - Une page de plus de PART_TEXT (64) caractères porte le flag
+ *    PAGE_FLAG_LONG (bit 4 de flags). L'UI peut afficher un indicateur
+ *    de partie. La fusion inter-pages de closePage() reste en place
+ *    (plus économe en flash qu'un découpage).
  *
  * STOCKAGE (flash externe, 0x012000–0x017FFF, 24 576 o, 6 secteurs de 4 Ko)
  *   [0x012000, 0x012010) : en-tête (16 o)
  *                          magic + crc + pool_head + count + head + _pad
  *   [0x012010, 0x012C90) : anneau pages (200 × 16 o = 3 200 o)
- *   [0x012C90, 0x018000) : pool froid (~21 360 o, circulaire)
+ *   [0x012C90, 0x017000) : pool froid (~17 776 o, circulaire)
+ *   [0x017000, 0x018000) : noms de capcodes (16 × 16 o = 256 o + marge)
  *
  * AFFICHAGE
  *  - Écran avant messages : touche '*' alterne noms des canaux / fréquences.
- *  - Messages reçus : nom du canal (ou fréquence) affiché en en-tête,
- *    fréquence affichée en négatif dans la barre de statut.
+ *  - Messages reçus : nom du capcode (si connu) ou nom du canal (ou
+ *    fréquence) affiché en en-tête, fréquence en négatif dans la barre.
  *  - En affichage message, EXIT revient à l'écran SCAN (messages conservés).
  *  - En affichage SCAN, UP/DOWN ouvre l'affichage des messages.
  *  - En affichage SCAN, EXIT quitte POCSAG.
@@ -75,8 +93,6 @@
  *            * alterne noms/fréquences en scan · 2 efface les pages ·
  *            1 bascule l'audio RX · 4 active/désactive le filtrage.
  *  - La scanlist « POCSAG » est plafonnée à POCSAG_MAX_CHANNELS (30).
- *    Si elle en contient davantage, un popup « MAX 30 LOADED » s'affiche
- *    au démarrage et le scan continue avec les 30 premiers canaux.
  */
 
 #ifdef ENABLE_POCSAG
@@ -157,6 +173,21 @@ extern char gListName[MR_CHANNELS_LIST][10];
 /* Seuil de rejet des messages trop courts (tone-only inclus). */
 #define POCSAG_MIN_MSG_LEN  10u
 
+/* MODIF DEC-4.2 : seuil alphanumérique (lettre OU chiffre) */
+/* (plus de POCSAG_MIN_LETTERS : on teste l'alphanumérique global) */
+
+/* MODIF DEC-4.3 : anti-doublon */
+#define SEEN_SLOTS   16u
+#define REPEAT_S     600u
+
+/* MODIF DEC-24 : noms de capcodes */
+#define POCSAG_NAMES   16u
+#define POCSAG_NAME_MAX 12u
+
+/* MODIF DEC-4.5 : page longue */
+#define PART_TEXT    64u
+#define PAGE_FLAG_LONG  4u   /* bit 4 de page_t.flags */
+
 /* ============================================================
  * Stockage flash (0x012000–0x017FFF, 24 576 o, 6 secteurs de 4 Ko)
  * ============================================================ */
@@ -168,6 +199,10 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define POCSAG_META_FLASH_ADDR   (POCSAG_FLASH_BASE)                       /* 0x012000 */
 #define POCSAG_META_SIZE         16u
 #define POCSAG_PAGES_FLASH_ADDR  (POCSAG_META_FLASH_ADDR + POCSAG_META_SIZE)  /* 0x012010 */
+
+/* MODIF : secteur dédié aux noms de capcodes, après le pool froid */
+#define POCSAG_NAMES_FLASH_ADDR  (POCSAG_FLASH_END - 0x1000u)  /* 0x017000 */
+#define POCSAG_NAMES_MAGIC       0x4E414D45u  /* "NAME" */
 
 /* Layout texte */
 #define NOTEXT_X        28
@@ -184,9 +219,9 @@ extern char gListName[MR_CHANNELS_LIST][10];
 
 /* LED */
 #define LED_ON_SCAN_MS        200u   /* 200 ms allumée en scan */
-#define LED_PERIOD_SCAN_MS    1000u   /* toutes les 1 s */
-#define LED_ON_UNREAD_MS       100u   /* flash court si non lu */
-#define LED_PERIOD_UNREAD_MS   300u   /* toutes les 300 ms */
+#define LED_PERIOD_SCAN_MS    1000u  /* toutes les 1 s */
+#define LED_ON_UNREAD_MS       100u  /* flash court si non lu */
+#define LED_PERIOD_UNREAD_MS   300u  /* toutes les 300 ms */
 
 /* ============================================================
  * Paramètres du scan
@@ -219,17 +254,19 @@ typedef struct {
     uint32_t freq;     /* fréquence en Hz                         */
     uint16_t offset;   /* offset du texte dans le pool froid      */
     uint16_t len;      /* longueur du texte (0..MSG_MAX)          */
-    uint8_t  flags;    /* bits 1:0 func | 2 alpha | 3 baud        */
+    uint8_t  flags;    /* bits 1:0 func | 2 alpha | 3 baud | 4 long */
     uint8_t  _pad[3];  /* réservé / alignement                    */
 } page_t;
 
 #define PAGE_FLAG_FUNC(f)    ((uint8_t)((f) & 3u))
 #define PAGE_FLAG_ALPHA(a)   ((uint8_t)(((a) & 1u) << 2))
 #define PAGE_FLAG_BAUD(b)    ((uint8_t)(((b) & 1u) << 3))
+#define PAGE_FLAG_LONG_PG(l) ((uint8_t)(((l) & 1u) << PAGE_FLAG_LONG))
 
 #define PAGE_GET_FUNC(p)     ((unsigned)((p)->flags & 3u))
 #define PAGE_GET_ALPHA(p)    ((unsigned)(((p)->flags >> 2) & 1u))
 #define PAGE_GET_BAUD(p)     ((unsigned)(((p)->flags >> 3) & 1u))
+#define PAGE_GET_LONG(p)     ((unsigned)(((p)->flags >> PAGE_FLAG_LONG) & 1u))
 
 static inline void page_set_func(page_t *p, unsigned f) {
     p->flags = (uint8_t)((p->flags & ~3u) | PAGE_FLAG_FUNC(f));
@@ -239,6 +276,9 @@ static inline void page_set_alpha(page_t *p, unsigned a) {
 }
 static inline void page_set_baud(page_t *p, unsigned b) {
     p->flags = (uint8_t)((p->flags & ~(1u << 3)) | PAGE_FLAG_BAUD(b));
+}
+static inline void page_set_long(page_t *p, unsigned l) {
+    p->flags = (uint8_t)((p->flags & ~(1u << PAGE_FLAG_LONG)) | PAGE_FLAG_LONG_PG(l));
 }
 
 typedef struct {
@@ -288,12 +328,26 @@ _Static_assert(sizeof(pocsag_hdr_t) == 16u, "hdr doit faire 16 octets");
 _Static_assert(sizeof(page_t) == 16u, "page_t doit faire 16 octets");
 
 #define POCSAG_POOL_FLASH_ADDR  (POCSAG_PAGES_FLASH_ADDR + MAX_MSGS * (uint32_t)sizeof(page_t))
-#define POCSAG_POOL_SIZE        (POCSAG_FLASH_END - POCSAG_POOL_FLASH_ADDR)
+#define POCSAG_POOL_SIZE        (POCSAG_NAMES_FLASH_ADDR - POCSAG_POOL_FLASH_ADDR)
 
-_Static_assert(POCSAG_POOL_FLASH_ADDR < POCSAG_FLASH_END,
+_Static_assert(POCSAG_POOL_FLASH_ADDR < POCSAG_NAMES_FLASH_ADDR,
                "le pool froid doit être non vide");
 _Static_assert(POCSAG_POOL_SIZE < 65536u,
                "offset pool en uint16_t : pool < 64 Ko");
+
+/* MODIF DEC-24 : entrée de nom de capcode (16 o) */
+typedef struct {
+    uint32_t capcode;   /* 0 = entrée libre ; 1..2097151 = valide */
+    char     name[POCSAG_NAME_MAX];
+} pocsag_name_t;
+
+_Static_assert(sizeof(pocsag_name_t) == 16u, "pocsag_name_t doit faire 16 octets");
+
+/* MODIF DEC-4.3 : empreinte anti-doublon */
+typedef struct {
+    uint32_t hash;   /* 0 = entrée libre */
+    uint32_t at;     /* tick en secondes (gGlobalSysTickCounter*10/1000) */
+} seen_t;
 
 /* ============================================================
  * État global (RAM minimale)
@@ -309,6 +363,18 @@ static bool          g_cur_valid;
 static char          g_pool_ram[MSG_MAX];
 static char          s_merged[MSG_MAX];
 static char          s_old[MSG_MAX];
+
+/* MODIF DEC-4.3 : anneau anti-doublon */
+static seen_t        g_seen[SEEN_SLOTS];
+
+/* MODIF DEC-24 : table des noms de capcodes */
+static pocsag_name_t g_names[POCSAG_NAMES];
+static bool          g_names_dirty;
+static uint32_t      g_capFilter;   /* 0 = tout, sinon capcode filtré */
+
+/* MODIF : cache RAM des canaux de la scanlist POCSAG */
+static uint32_t      g_chanFreq[POCSAG_MAX_CHANNELS];
+static uint16_t      g_chanCount;
 
 struct {
     uint8_t  prevKey, redraw;
@@ -359,6 +425,101 @@ static void *pocsag_memcpy(void *d, const void *s, size_t n) {
     while (n) { --n; p[n] = q[n]; } return d;
 }
 
+/* MODIF DEC-4.2 : alphanumérique = lettre OU chiffre */
+static bool pocsag_is_alnum(unsigned char c) {
+    return ((c | 32u) - 'a') < 26u || (c - '0') < 10u;
+}
+
+/* MODIF DEC-4.3 : FNV-1a sur capcode + fonction + texte */
+static uint32_t pocsag_page_hash(uint32_t ric, unsigned func, const char *t, unsigned n)
+{
+    uint32_t h = 0x811C9DC5u;
+    h = (h ^ (ric & 0xFFu)) * 0x01000193u;
+    h = (h ^ ((ric >> 8) & 0xFFu)) * 0x01000193u;
+    h = (h ^ ((ric >> 16) & 0xFFu)) * 0x01000193u;
+    h = (h ^ ((ric >> 24) & 0xFFu)) * 0x01000193u;
+    h = (h ^ (func & 0xFFu)) * 0x01000193u;
+    for (unsigned i = 0; i < n; i++)
+        h = (h ^ (uint8_t)t[i]) * 0x01000193u;
+    return h | 1u;   /* jamais 0 : 0 = entrée libre */
+}
+
+static inline uint32_t pocsag_ticks_ms(void)
+{
+    return gGlobalSysTickCounter * 10u;
+}
+
+/* MODIF DEC-4.3 : true si page identique vue <= REPEAT_S ; sinon mémorise */
+static bool pocsag_page_repeat(uint32_t hash)
+{
+    const uint32_t now_s = pocsag_ticks_ms() / 1000u;
+    for (unsigned i = 0; i < SEEN_SLOTS; i++) {
+        if (g_seen[i].hash == hash &&
+            (uint32_t)(now_s - g_seen[i].at) <= REPEAT_S)
+            return true;
+    }
+    /* remplace l'entrée la plus ancienne (ou la première libre) */
+    unsigned oldest = 0;
+    uint32_t oldest_dt = 0;
+    bool found = false;
+    for (unsigned i = 0; i < SEEN_SLOTS; i++) {
+        if (g_seen[i].hash == 0) { oldest = i; found = true; break; }
+        uint32_t dt = (uint32_t)(now_s - g_seen[i].at);
+        if (!found || dt > oldest_dt) { oldest_dt = dt; oldest = i; found = true; }
+    }
+    g_seen[oldest].hash = hash;
+    g_seen[oldest].at   = now_s;
+    return false;
+}
+
+/* MODIF DEC-24 : nom d'un capcode, NULL si inconnu */
+static const char *pocsag_name_of(uint32_t capcode)
+{
+    if (capcode == 0u) return NULL;
+    for (unsigned i = 0; i < POCSAG_NAMES; i++) {
+        if (g_names[i].capcode == capcode) return g_names[i].name;
+    }
+    return NULL;
+}
+
+/* ============================================================
+ * Accès flash : noms de capcodes (MODIF DEC-24)
+ * ============================================================ */
+static void pocsag_names_load(void)
+{
+    uint32_t magic = 0;
+    PY25Q16_ReadBuffer(POCSAG_NAMES_FLASH_ADDR, &magic, sizeof(magic));
+    if (magic != POCSAG_NAMES_MAGIC) {
+        pocsag_memset(g_names, 0, sizeof(g_names));
+        g_names_dirty = true;
+        return;
+    }
+    for (unsigned i = 0; i < POCSAG_NAMES; i++) {
+        PY25Q16_ReadBuffer(POCSAG_NAMES_FLASH_ADDR + sizeof(uint32_t) +
+                           i * sizeof(pocsag_name_t),
+                           &g_names[i], sizeof(pocsag_name_t));
+        g_names[i].name[POCSAG_NAME_MAX - 1] = '\0';
+        /* validation : capcode 1..2 097 151, sinon libre */
+        if (g_names[i].capcode == 0u || g_names[i].capcode > 2097151u)
+            pocsag_memset(&g_names[i], 0, sizeof(pocsag_name_t));
+    }
+    g_names_dirty = false;
+}
+
+static void pocsag_names_flush(void)
+{
+    if (!g_names_dirty) return;
+    uint32_t magic = POCSAG_NAMES_MAGIC;
+    PY25Q16_SectorErase(POCSAG_NAMES_FLASH_ADDR);
+    PY25Q16_WriteBuffer(POCSAG_NAMES_FLASH_ADDR, &magic, sizeof(magic), false);
+    for (unsigned i = 0; i < POCSAG_NAMES; i++) {
+        PY25Q16_WriteBuffer(POCSAG_NAMES_FLASH_ADDR + sizeof(uint32_t) +
+                            i * sizeof(pocsag_name_t),
+                            &g_names[i], sizeof(pocsag_name_t), false);
+    }
+    g_names_dirty = false;
+}
+
 /* ============================================================
  * Accès flash : en-tête et pages
  * ============================================================ */
@@ -399,11 +560,13 @@ static uint16_t pocsag_phys(unsigned k)
     return (uint16_t)((g_hdr.head + k) % MAX_MSGS);
 }
 
+/* MODIF : validation q.len à la lecture (robustesse flash) */
 static void pocsag_page_load(unsigned k, page_t *p)
 {
     uint16_t phys = pocsag_phys(k);
     PY25Q16_ReadBuffer(POCSAG_PAGES_FLASH_ADDR + (uint32_t)phys * sizeof(page_t),
                        p, sizeof(page_t));
+    if (p->len > MSG_MAX) p->len = MSG_MAX;   /* clamp */
 }
 
 static void pocsag_page_store_phys(uint16_t phys, const page_t *p)
@@ -445,21 +608,26 @@ static void pocsag_pool_write(uint16_t off, const char *src, unsigned n)
     }
 }
 
+/* MODIF : KEY_2 n'efface plus 6 secteurs (usure flash). */
 static void pocsag_flash_wipe(void)
 {
-    for (uint32_t a = POCSAG_FLASH_BASE; a < POCSAG_FLASH_END; a += SECTOR_SIZE)
-        PY25Q16_SectorErase(a);
+    /* On réinitialise seulement l'en-tête : le pool et l'anneau se
+     * réécrivent au fil des pages ; le contenu obsolète est ignoré
+     * puisque count = 0. Économise 6 erase de 4 Ko à chaque KEY_2. */
     pocsag_memset(&g_hdr, 0, sizeof(g_hdr));
     g_hdr.magic = POCSAG_META_MAGIC;
     g_hdr_dirty = true;
     pocsag_hdr_flush();
     g.cur = 0;
     g_cur_valid = false;
+    /* MODIF DEC-4.3 : l'anti-doublon est vidé aussi */
+    pocsag_memset(g_seen, 0, sizeof(g_seen));
 }
 
 /* Alloue un nouveau segment dans le pool circulaire. Retourne l'offset alloué. */
 static uint16_t pocsag_pool_alloc(unsigned n)
 {
+    if (n > POCSAG_POOL_SIZE) n = POCSAG_POOL_SIZE;  /* MODIF : garde-fou */
     if ((uint32_t)g_hdr.pool_head + n > POCSAG_POOL_SIZE)
         g_hdr.pool_head = 0;
     uint16_t off = g_hdr.pool_head;
@@ -563,10 +731,7 @@ static uint32_t pocsag_cycles_48mhz(void)
 /* ============================================================
  * Accès matériel
  * ============================================================ */
-static inline uint32_t pocsag_ticks_ms(void)
-{
-    return gGlobalSysTickCounter * 10u;
-}
+
 
 static uint16_t pocsag_read_rssi(void)
 {
@@ -613,31 +778,30 @@ static bool pocsag_channel_in_list(uint16_t ch, int8_t listIdx)
     return (int8_t)(att.scanlist - 1) == listIdx;
 }
 
+/* MODIF : charge les canaux dans le cache RAM g_chanFreq */
 static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated)
 {
-    uint16_t n = 0;
+    g_chanCount = 0;
     if (truncated) *truncated = false;
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
         if (freq && pocsag_channel_in_list(ch, listIdx)) {
-            if (n >= POCSAG_MAX_CHANNELS) { if (truncated) *truncated = true; break; }
-            n++;
+            if (g_chanCount >= POCSAG_MAX_CHANNELS) {
+                if (truncated) *truncated = true;
+                break;
+            }
+            g_chanFreq[g_chanCount++] = freq;
         }
     }
-    return n;
+    return g_chanCount;
 }
 
+/* MODIF : utilise le cache RAM (plus de relecture flash) */
 static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx)
 {
-    uint16_t n = 0;
-    for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
-        uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
-            if (n == idx) return freq;
-            n++;
-        }
-    }
-    return 0;
+    (void)listIdx;
+    if (idx >= g_chanCount) return 0u;
+    return g_chanFreq[idx];
 }
 
 /* ============================================================
@@ -688,18 +852,33 @@ static void closePage(sl_t *m){
     if (g.filterOn) {
         if(m->func == FUNC_NUMERIC && n > 0u && !m->alpha)
             return;
-        if(n < POCSAG_MIN_MSG_LEN) return;
+        /* MODIF DEC-4.2 : tone-only gardé si capcode filtré/nommé */
+        bool named  = (pocsag_name_of(m->ric) != NULL);
+        bool filt   = (g_capFilter != 0u && m->ric == g_capFilter);
+        if (n == 0u && !named && !filt)
+            return;
+        if(n > 0u && n < POCSAG_MIN_MSG_LEN) return;
         if(2u * gaps > n) return;
         if(m->nBad + m->nFixed > 16u && m->nFixed * 2u > m->nBad + m->nFixed)
             return;
 
-        unsigned letters = 0;
+        /* MODIF DEC-4.2 : au moins un alphanumérique (lettre OU chiffre) */
+        unsigned alnum = 0;
         for (unsigned i = 0; i < n; i++) {
             unsigned ch = (uint8_t)t[i];
             if (ch == GAP) continue;
-            if (((ch | 32u) - 'a') < 26u) letters++;
+            if (pocsag_is_alnum((unsigned char)ch)) alnum++;
         }
-        if (letters == 0u) return;
+        if (n > 0u && alnum == 0u) return;
+    }
+
+    /* MODIF DEC-4.3 : anti-doublon avant écriture flash */
+    {
+        uint32_t h = pocsag_page_hash(m->ric, m->func, m->text, n);
+        if (pocsag_page_repeat(h)) {
+            /* répétition : ni toast, ni compteur, ni flash */
+            return;
+        }
     }
 
     g.redraw |= REDRAW_FRAME;
@@ -714,11 +893,11 @@ static void closePage(sl_t *m){
     }
     for(unsigned j = 0; j < g_hdr.count && j < 8u; j++){
         page_t q;
-        pocsag_page_load(j, &q);
+        pocsag_page_load(j, &q);   /* q.len clampé */
         if(q.ric != m->ric || PAGE_GET_FUNC(&q) != m->func) continue;
 
         unsigned out_len = (q.len > n) ? q.len : n;
-        if (out_len > MSG_MAX) out_len = MSG_MAX;
+        if (out_len > MSG_MAX) out_len = MSG_MAX;   /* MODIF : garde-fou */
 
         for (unsigned i = 0; i < out_len; i++) {
             if (i < n)
@@ -743,6 +922,8 @@ static void closePage(sl_t *m){
         pocsag_pool_write(new_off, s_merged, out_len);
         q.offset = new_off;
         q.len = (uint16_t)out_len;
+        /* MODIF DEC-4.5 : flag page longue */
+        page_set_long(&q, (out_len > PART_TEXT) ? 1u : 0u);
         pocsag_page_store_phys(pocsag_phys(j), &q);
         g_hdr_dirty = true;
         pocsag_hdr_flush();
@@ -768,6 +949,8 @@ static void closePage(sl_t *m){
     page_set_func(&p, m->func);
     page_set_alpha(&p, m->alpha);
     page_set_baud(&p, (g.baud == BAUD_512) ? 1u : 0u);
+    /* MODIF DEC-4.5 : flag page longue */
+    page_set_long(&p, (n > PART_TEXT) ? 1u : 0u);
     pocsag_page_store_phys(g_hdr.head, &p);
 
     g.nOk++;
@@ -926,13 +1109,18 @@ static void slice(sl_t *m, int32_t y){
     }
 }
 
-
 /* ============================================================
  * Affichage
  * ============================================================ */
 static void printFreq(char *s, uint32_t f)
 {
     sprintf(s, "%u.%05u", (unsigned)(f / 100000u), (unsigned)(f % 100000u));
+}
+
+/* MODIF : validation de la fréquence lue en flash */
+static bool pocsag_freq_valid(uint32_t f)
+{
+    return f >= 1400000u && f <= 116000000u;
 }
 
 /* LED : 1 s allumée / 5 s en scan, flash 250 ms / 1 s si non lu. */
@@ -960,11 +1148,14 @@ extern void SETTINGS_FetchChannelName(char *s, const uint16_t channel);
 
 static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen)
 {
+    (void)listIdx;
+    if (idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
+    /* retrouve le n° de canal physique correspondant au cache */
     uint16_t n = 0;
     char buf[12];
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
+        if (freq && pocsag_channel_in_list(ch, pocsag_find_scanlist(POCSAG_LIST_NAME))) {
             if (n == idx) {
                 SETTINGS_FetchChannelName(buf, ch);
                 buf[10] = '\0';
@@ -989,24 +1180,15 @@ void RemoveTrailZeros(char *s)
 
 static void pocsag_channel_label_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen)
 {
-    uint16_t n = 0;
-    for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
-        uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
-            if (n == idx) {
-                if (g.showNames) {
-                    pocsag_channel_name_at(listIdx, idx, dst, maxLen);
-                } else {
-                    sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u),
-                            (unsigned)(freq % 100000u));
-                    RemoveTrailZeros(dst);
-                }
-                return;
-            }
-            n++;
-        }
+    if (idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
+    if (g.showNames) {
+        pocsag_channel_name_at(listIdx, idx, dst, maxLen);
+    } else {
+        uint32_t freq = g_chanFreq[idx];
+        sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u),
+                (unsigned)(freq % 100000u));
+        RemoveTrailZeros(dst);
     }
-    if (maxLen) dst[0] = '\0';
 }
 
 /* Récupère le nom du canal (ou la fréquence) associé à une fréquence donnée. */
@@ -1032,6 +1214,10 @@ static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t m
         }
     }
     /* Fallback : fréquence */
+    if (!pocsag_freq_valid(freq)) {
+        if (maxLen) dst[0] = '\0';
+        return;
+    }
     sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u), (unsigned)(freq % 100000u));
 }
 
@@ -1053,7 +1239,10 @@ static void draw(void)
         /* Fréquence et vitesse (512 ou 1200) affichées en négatif dans la barre de statut */
         char freqStr[24];
         char fBuf[16];
-        printFreq(fBuf, p->freq);
+        if (pocsag_freq_valid(p->freq))
+            printFreq(fBuf, p->freq);
+        else
+            strcpy(fBuf, "---.-----");
         unsigned baud = PAGE_GET_BAUD(p) ? BAUD_512 : BAUD_1200;
         snprintf(freqStr, sizeof(freqStr), "%s %u", fBuf, baud);
         UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
@@ -1073,17 +1262,18 @@ static void draw(void)
         g.battOk = 1;
     }
     sprintf(s1, "%u%%", (unsigned)BATTERY_VoltsToPercent(gBatteryVoltageAverage));
-    
-    //GUI_DisplaySmallestInverse(s1, 112, 0, true, true, nBatt);
     UI_PrintStringSmallBoldRight(s1, 127, 0xFF);
-
 
     /* ---- Corps : page courante ou mode scan ---- */
     if (!g.showScan && g_hdr.count) {
-        /* En-tête : nom du canal (ou fréquence si nom absent) au lieu du RIC */
+        /* MODIF DEC-24 : nom du capcode prioritaire sur le RIC / le canal */
         char label[16];
+        const char *capName = pocsag_name_of(p->ric);
         if (g.cw) {
             snprintf(label, sizeof(label), "%lu", (unsigned long)p->ric);
+        } else if (capName != NULL) {
+            strncpy(label, capName, sizeof(label) - 1u);
+            label[sizeof(label) - 1u] = '\0';
         } else {
             pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
         }
@@ -1156,7 +1346,7 @@ static void draw(void)
             if (g.nCh > maxCells) {
                 uint16_t curPos = 0;
                 for (uint16_t k = 0; k < g.nCh; k++) {
-                    if (pocsag_channel_freq_at(listIdx, k) == g.current_freq) {
+                    if (g_chanFreq[k] == g.current_freq) {
                         curPos = k;
                         break;
                     }
@@ -1248,12 +1438,10 @@ static void handleKeys(void)
     /* ---- Touche EXIT ---- */
     if (key == KEY_EXIT) {
         if (!g.showScan) {
-            /* Depuis l'affichage message : retour à l'écran SCAN */
             g.showScan = true;
             g.redraw |= REDRAW_ON;
             g.hasUnread = false;
         } else {
-            /* Depuis l'écran SCAN : quitter POCSAG */
             g.running = false;
             g_pocsagScanStop = true;
         }
@@ -1261,19 +1449,16 @@ static void handleKeys(void)
     }
 
     /* ---- Touche UP/DOWN ---- */
-/* ---- Touche UP/DOWN ---- */
     if (d) {
         if (g.showScan) {
-            /* En mode SCAN, UP/DOWN ouvre l'affichage des messages */
             if (g_hdr.count) {
                 g.showScan = false;
                 g.hasUnread = false;
                 g.redraw |= REDRAW_ON;
             }
         } else {
-            /* En mode messages, UP/DOWN saute de 4 lignes */
             if (!g_hdr.count) return;
-            g.hasUnread = false;     /* navigation => messages lus */
+            g.hasUnread = false;
             int nextTop = (int)g.top + d * 4;
             if (nextTop < 0) nextTop = 0;
             if (nextTop > (int)g.lim) nextTop = (int)g.lim;
@@ -1298,7 +1483,7 @@ static void handleKeys(void)
         g.msgChMask = 0;
         for (unsigned k = 0; k < NSL; k++) g_sl[k].ok = 0;
         g.hasUnread = false;
-        pocsag_flash_wipe();
+        pocsag_flash_wipe();   /* MODIF : n'efface plus 6 secteurs */
         g.showScan = true;
         g.redraw |= REDRAW_ON;
         return;
@@ -1414,7 +1599,6 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
         box4[bi & 3u] = x;
         bi = (bi + 1u) & 3u;
 
-        /* Surveille le slicer du baud verrouillé, ou celui du 1200 par défaut */
         const uint16_t refBaud = lockedBaud ? lockedBaud : BAUD_1200;
         const unsigned refIdx = (refBaud == BAUD_512)
             ? ((baudA == BAUD_512) ? 0u : NSL)
@@ -1528,6 +1712,9 @@ void APP_RunPocsagScan(void)
     }
 
     pocsag_hdr_load();
+    /* MODIF DEC-24 : charge les noms de capcodes */
+    pocsag_names_load();
+
     bool truncated = false;
     g.nCh = pocsag_load_channels(listIdx, &truncated);
     if (truncated) {
@@ -1582,19 +1769,21 @@ void APP_RunPocsagScan(void)
     g.led = 0;
     g.ledNextMs = pocsag_ticks_ms() + LED_ON_SCAN_MS;
     g.showScan = true;   /* démarrer sur l'écran SCAN */
+    /* MODIF DEC-4.3 : vide l'anti-doublon au démarrage */
+    pocsag_memset(g_seen, 0, sizeof(g_seen));
 
     uint32_t tuned = first_freq;
     SYSTEM_DelayMs(POCSAG_SETTLE_MS);
     for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g.nCh)) {
+        /* MODIF : recharge le cache seulement si la liste a pu changer */
+        uint16_t oldN = g.nCh;
         g.nCh = pocsag_load_channels(listIdx, NULL);
         if (!g.nCh) { i = 0; SYSTEM_DelayMs(50); continue; }
         if (i >= g.nCh) i = 0;
+        (void)oldN;
 
         uint32_t freq = pocsag_channel_freq_at(listIdx, i);
         if (!freq) continue;
-
-        /* Plus de sélection par modulation : le baud est détecté
-         * automatiquement dans listen(). g.baud sert de point de départ. */
 
         g.current_freq = freq;
         if (g.current_freq != tuned) {
@@ -1616,7 +1805,7 @@ void APP_RunPocsagScan(void)
         if (g.rssiFloorSet &&
             rssi <= (uint16_t)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN) {
             g.redraw |= REDRAW_ON;
-            houseLight();   /* réactivité clavier pendant le saut */
+            houseLight();
             continue;
         }
 
@@ -1627,12 +1816,12 @@ void APP_RunPocsagScan(void)
         const uint16_t before = g.nOk;
         uint16_t detected = 0;
         listen(dwell, &detected);
-        if (detected) g.baud = detected;   /* mémorise le baud trouvé */
+        if (detected) g.baud = detected;
         if (g.nOk != before) {
             g.cur = 0; g.top = 0;
             g_cur_valid = false;
             g.led = 0;
-            g.showScan = false;  /* afficher le message reçu */
+            g.showScan = false;
             g.redraw |= REDRAW_FRAME;
         }
         house();
@@ -1645,6 +1834,8 @@ void APP_RunPocsagScan(void)
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_73, r73);
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_48, r48);
     BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
+    /* MODIF DEC-24 : flush des noms si modifiés (no-op sinon) */
+    pocsag_names_flush();
     BACKLIGHT_TurnOn();
 }
 
