@@ -1,109 +1,5 @@
 /* pocsag.c — scan POCSAG résident (scanlist « POCSAG »), décodage 1200/512 bauds
- *
- * Le décodeur (filtre, 3 slicers à hystérésis, DPLL, mot de synchro dans
- * les deux polarités, BCH avec correction d'un bit, assemblage des pages) est
- * celui de l'app POCSAG RX, inchangé, étendu au 512 bauds.
- *
- * BAUD
- *  - Le baudrate est FIXÉ par la modulation du canal dans la scanlist :
- *    AM → 512 bauds, FM → 1200 bauds. Le récepteur reste toujours en NFM.
- *    Détection automatique dans listen() : les deux bauds sont testés en
- *    parallèle (NSL_DUAL), verrouillage sur le premier sync trouvé.
- *
- * SCAN RAPIDE PAR SEUIL RSSI
- *  - Les canaux de la scanlist « POCSAG » sont mis en cache en RAM
- *    (g_chanFreq) au démarrage ; plus de relecture flash à chaque tour.
- *  - Sur chaque canal : accord, POCSAG_SETTLE_MS (12 ms) de stabilisation,
- *    puis LECTURE DU RSSI. Si RSSI <= plancher + marge, on saute
- *    immédiatement au canal suivant (aucun dwell). Sinon, on lance le
- *    dwell (40 ms si signal marginal, 100 ms si signal franc).
- *  - Le plancher de bruit est calibré sur les 16 premiers canaux du
- *    premier tour, puis figé. La marge est POCSAG_RSSI_SKIP_MARGIN (6).
- *  - Rien : canal suivant. Trouvé : on décode jusqu'à la fin de l'émission
- *    (plus aucun lot pendant POCSAG_END_MS), puis on affiche la ou les pages
- *    reçues avec la fréquence en en-tête, et le scan reprend.
- *
- * LED
- *  - Clignote toutes les 5 s en scan normal, toutes les 1 s si au moins
- *    un message reçu n'a pas été lu (hasUnread). Le clignotement est
- *    cadencé par pocsag_ticks_ms() et fonctionne aussi pendant listen()
- *    via houseLight().
- *
- * AUDIO (touche 1)
- *  - La touche 1 bascule l'écoute du son RX (plus de hold) : toggle
- *    audioOn, active/désactive le chemin audio et l'AF du BK4819.
- *
- * FILTRAGE DES MESSAGES (touche 4, actif par défaut)
- *  - Quand le filtre est actif :
- *      · rejet des messages de moins de POCSAG_MIN_MSG_LEN (10) caractères
- *        (les tone-only ont len == 0 et sont donc aussi ignorés) ;
- *      · rejet des messages numériques purs (func=0 sans alpha) ;
- *      · rejet des messages dont plus de la moitié des caractères sont des
- *        GAP (2*gaps > n) ;
- *      · rejet des pages dont trop de mots BCH ont été corrigés
- *        (nBad + nFixed > 16 et nFixed*2 > nBad+nFixed) ;
- *      · rejet des messages sans AUCUN alphanumérique (lettre OU chiffre) :
- *        le bruit (|%, -- .) est jeté, mais les numéros de téléphone
- *        (555-1234) et les pages numériques (---- 911 ----) sont gardés.
- *  - Quand le filtre est désactivé (indicateur "RAW" en scan) :
- *      · TOUT passe, y compris les numériques purs, les messages courts,
- *        les pages bruitées et les pages sans alphanumérique.
- *  - Numérique (Option B) : preferAlpha() est conservée pour rattraper
- *    les messages alpha émis par erreur sur func=0.
- *  - BCH : les mots corrigés (1 bit) sont comptés (nFixed) ainsi que les
- *    mots non corrigeables (nBad).
- *
- * ANTI-DOUBLON (DEC-4.3)
- *  - Anneau RAM de 16 empreintes FNV-1a (capcode + fonction + texte).
- *    Une page identique à une page vue il y a <= 600 s est ignorée
- *    (pas d'écriture flash, pas de toast, pas de compteur). Évite
- *    l'usure flash sur les pagers qui répètent, et le bruit en liste.
- *
- * FILTRE CAPCODE / NOMS (DEC-24)
- *  - g_capFilter : si != 0, seules les pages de ce capcode sont gardées
- *    (0 = tout garder). Un capcode filtré garde ses tone-only (alerte
- *    du pager, "(tone only)" affiché).
- *  - g_names[NOMS] : jusqu'à 16 noms de capcodes (12 caractères ASCII
- *    imprimables), chargés depuis le secteur POCSAG_NAMES_FLASH_ADDR.
- *    Un capcode nommé voit son nom affiché à la place du RIC.
- *  - Un capcode nommé garde ses tone-only (DEC-24.1).
- *
- * PARTIES DE PAGE LONGUE (DEC-4.5)
- *  - Une page de plus de PART_TEXT (64) caractères porte le flag
- *    PAGE_FLAG_LONG (bit 4 de flags). L'UI peut afficher un indicateur
- *    de partie. La fusion inter-pages de closePage() reste en place
- *    (plus économe en flash qu'un découpage).
- *
- * STOCKAGE (flash externe, 0x012000–0x017FFF, 24 576 o, 6 secteurs de 4 Ko)
- *   [0x012000, 0x012010) : en-tête (16 o)
- *                          magic + crc + pool_head + count + head + _pad
- *   [0x012010, 0x012C90) : anneau pages (200 × 16 o = 3 200 o)
- *   [0x012C90, 0x017000) : pool froid (~17 776 o, circulaire)
- *   [0x017000, 0x018000) : noms de capcodes (16 × 16 o = 256 o + marge)
- *
- * AFFICHAGE
- *  - Écran avant messages : touche '*' alterne noms des canaux / fréquences.
- *  - Messages reçus : nom du capcode (si connu) ou nom du canal (ou
- *    fréquence) affiché en en-tête, fréquence en négatif dans la barre.
- *  - En affichage message, EXIT revient à l'écran SCAN (messages conservés).
- *  - En affichage SCAN, UP/DOWN ouvre l'affichage des messages.
- *  - En affichage SCAN, EXIT quitte POCSAG.
- *
- * Touches : EXIT quitte/revient · UP/DOWN pages ou ouvre les messages ·
- *            * alterne noms/fréquences en scan · 2 efface les pages ·
- *            1 bascule l'audio RX · 4 active/désactive le filtrage.
- *  - La scanlist « POCSAG » est plafonnée à POCSAG_MAX_CHANNELS (30).
- *
- * RÉACTIVITÉ CLAVIER (patch)
- *  - handleKeys() est appelé tous les KEY_SCAN_EVERY (32) échantillons
- *    (~3.3 ms à 9600 Hz) directement dans la boucle de listen(), y compris
- *    dans l'attente active du prochain échantillon.
- *  - ledTick()/backlightTick() restent à HOUSE_EVERY (192) ~20 ms.
- *  - Un draw() est déclenché dès qu'une touche a marqué g.redraw, même en
- *    plein listen(), pour un retour visuel immédiat.
- *  - SYSTEM_DelayMs(POCSAG_SETTLE_MS) est remplacé par pocsag_settle(),
- *    qui scrute le clavier pendant l'attente.
- *  - KEY_DEBOUNCE_MAX_MS réduit de 100 à 40 ms (relâchement plus rapide).
+ * + second mode décodage Mike (touche 6, indicateur "M" en haut).
  */
 
 #ifdef ENABLE_POCSAG
@@ -136,17 +32,16 @@
 #include "app/pocsag.h"
 
 extern char gListName[MR_CHANNELS_LIST][10];
+extern void SETTINGS_FetchChannelName(char *s, const uint16_t channel);
 
 /* ============================================================
- * Constantes POCSAG (app POCSAG RX)
+ * Constantes POCSAG
  * ============================================================ */
 #define BIAS_CODE      2048u
 #define FS             9600u
 #define CYC_PER_SAMPLE (48000000u / FS)
 
-/* Scrutation clavier rapide (~3.3 ms à 9600 Hz) */
 #define KEY_SCAN_EVERY 32u
-/* Scrutation LED/backlight (~20 ms) */
 #define HOUSE_EVERY    192u
 
 #define BUSY_MAX       19200u
@@ -167,7 +62,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define STEP_512    3495u
 #define DUP_512     300u
 #define PLL_SHIFT   3
-#define DIRTY_WORDS 1u      /* Ne bloque plus les 8 mots suivants après une erreur BCH */
+#define DIRTY_WORDS 1u
 
 #define BAUD_1200   1200u
 #define BAUD_512    512u
@@ -175,34 +70,42 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define SYNC        0x7CD215D8u
 #define IDLE        0x7A89C197u
 #define GEN         0x769u
-#define SYNC_ERR    3u      /* Tolère jusqu'à 3 bits faux sur le mot de synchro (32 bits) */
+#define SYNC_ERR    3u
 #define BATCH_WORDS 16u
 #define HUNT        0xFFu
 #define FUNC_NUMERIC 0u
-#define AUTO_MIN_ALPHA 6u
+#define AUTO_MIN_ALPHA   6u
 #define AUTO_MIN_LETTERS 4u
-#define AUTO_MARGIN    9
-#define MSG_MAX     254u       /* plafond stockage/affichage (fusion incluse) */
+#define AUTO_MARGIN      9
+#define MSG_MAX     254u
 #define GAP         0x7Fu
-#define BAD_RUN     10u      /* Tolère 5 mots consécutifs mauvais avant de couper la page */
+#define BAD_RUN     10u
 
-/* Seuil de rejet des messages trop courts (tone-only inclus). */
 #define POCSAG_MIN_MSG_LEN  10u
 
-/* MODIF DEC-4.2 : seuil alphanumérique (lettre OU chiffre) */
-/* (plus de POCSAG_MIN_LETTERS : on teste l'alphanumérique global) */
-
-/* MODIF DEC-4.3 : anti-doublon */
+/* Anti-doublon (mode standard) */
 #define SEEN_SLOTS   16u
 #define REPEAT_S     600u
 
-/* MODIF DEC-24 : noms de capcodes */
-#define POCSAG_NAMES   16u
+/* Noms de capcodes (mode standard) */
+#define POCSAG_NAMES    16u
 #define POCSAG_NAME_MAX 12u
 
-/* MODIF DEC-4.5 : page longue */
-#define PART_TEXT    64u
-#define PAGE_FLAG_LONG  4u   /* bit 4 de page_t.flags */
+/* Page longue (mode standard) */
+#define PART_TEXT       64u
+#define PAGE_FLAG_LONG  4u
+
+static const char NUMERIC[16] = {'0','1','2','3','4','5','6','7','8','9','*','U',' ','-',')','('};
+static const char ALPHA[128] = {
+    /* 0x00-0x0F */ '@','A','B','C','D','E','F','G','H','I','J','K','L','M','N','O',
+    /* 0x10-0x1F */ 'P','Q','R','S','T','U','V','W','X','Y','Z','[','\\',']','^','_',
+    /* 0x20-0x2F */ ' ','!','"','#','$','%','&',0x27,'(',')','*','+',',','-','.','/',
+    /* 0x30-0x3F */ '0','1','2','3','4','5','6','7','8','9',':',';','<','=','>','?',
+    /* 0x40-0x4F */ '@','a','b','c','d','e','f','g','h','i','j','k','l','m','n','o',
+    /* 0x50-0x5F */ 'p','q','r','s','t','u','v','w','x','y','z','{','|','}','~',0x7F,
+    /* 0x60-0x6F */ 0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,
+    /* 0x70-0x7F */ 0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F,0x7F
+};
 
 /* ============================================================
  * Stockage flash (0x012000–0x017FFF, 24 576 o, 6 secteurs de 4 Ko)
@@ -212,32 +115,29 @@ extern char gListName[MR_CHANNELS_LIST][10];
 
 #define MAX_MSGS                 200u
 
-#define POCSAG_META_FLASH_ADDR   (POCSAG_FLASH_BASE)                       /* 0x012000 */
+#define POCSAG_META_FLASH_ADDR   (POCSAG_FLASH_BASE)
 #define POCSAG_META_SIZE         16u
-#define POCSAG_PAGES_FLASH_ADDR  (POCSAG_META_FLASH_ADDR + POCSAG_META_SIZE)  /* 0x012010 */
+#define POCSAG_PAGES_FLASH_ADDR  (POCSAG_META_FLASH_ADDR + POCSAG_META_SIZE)
 
-/* MODIF : secteur dédié aux noms de capcodes, après le pool froid */
-#define POCSAG_NAMES_FLASH_ADDR  (POCSAG_FLASH_END - 0x1000u)  /* 0x017000 */
-#define POCSAG_NAMES_MAGIC       0x4E414D45u  /* "NAME" */
+#define POCSAG_NAMES_FLASH_ADDR  (POCSAG_FLASH_END - 0x1000u)
+#define POCSAG_NAMES_MAGIC       0x4E414D45u
 
 /* Layout texte */
-#define NOTEXT_X        28
-#define TITLE_X         2u
 #define CAPS_END        127u
 #define ROW_CHARS       18u
 #define CW_COMPACT      14u
 #define ROWS            6u
 
-/* Répétition touches UP/DOWN, en millisecondes réelles. */
+/* Touches */
 #define KEY_REPEAT_DELAY_MS   320u
 #define KEY_REPEAT_PERIOD_MS   85u
-#define KEY_DEBOUNCE_MAX_MS    40u  /* tolérance KEY_INVALID (rebond) — réduit de 100 à 40 ms */
+#define KEY_DEBOUNCE_MAX_MS    40u
 
 /* LED */
-#define LED_ON_SCAN_MS        200u   /* 200 ms allumée en scan */
-#define LED_PERIOD_SCAN_MS    1000u  /* toutes les 1 s */
-#define LED_ON_UNREAD_MS       100u  /* flash court si non lu */
-#define LED_PERIOD_UNREAD_MS   300u  /* toutes les 300 ms */
+#define LED_ON_SCAN_MS        200u
+#define LED_PERIOD_SCAN_MS    1000u
+#define LED_ON_UNREAD_MS       100u
+#define LED_PERIOD_UNREAD_MS   300u
 
 /* ============================================================
  * Paramètres du scan
@@ -245,8 +145,7 @@ extern char gListName[MR_CHANNELS_LIST][10];
 #define POCSAG_LIST_NAME    "POCSAG"
 #define POCSAG_MAX_CHANNELS 30u
 
-#define POCSAG_SETTLE_MS       12u   /* 12 ms pour verrouillage PLL et stabilisation DC audio */
-
+#define POCSAG_SETTLE_MS       12u
 #define POCSAG_DWELL_MIN_MS     40u
 #define POCSAG_DWELL_MAX_MS    100u
 
@@ -266,12 +165,12 @@ extern char gListName[MR_CHANNELS_LIST][10];
  * ============================================================ */
 
 typedef struct {
-    uint32_t ric;      /* identifiant destinataire                */
-    uint32_t freq;     /* fréquence en Hz                         */
-    uint16_t offset;   /* offset du texte dans le pool froid      */
-    uint16_t len;      /* longueur du texte (0..MSG_MAX)          */
-    uint8_t  flags;    /* bits 1:0 func | 2 alpha | 3 baud | 4 long */
-    uint8_t  _pad[3];  /* réservé / alignement                    */
+    uint32_t ric;
+    uint32_t freq;
+    uint16_t offset;
+    uint16_t len;
+    uint8_t  flags;
+    uint8_t  _pad[3];
 } page_t;
 
 #define PAGE_FLAG_FUNC(f)    ((uint8_t)((f) & 3u))
@@ -304,7 +203,7 @@ typedef struct {
     uint32_t inv;
     uint32_t ric;
     uint32_t at;
-    uint16_t len;      /* uint16_t : MSG_MAX > 255 */
+    uint16_t len;
     uint8_t  num;
     uint8_t  dirty;
     uint8_t  nb;
@@ -312,36 +211,36 @@ typedef struct {
     uint8_t  has;
     uint8_t  func;
     uint8_t  alpha;
-    uint16_t alen;     /* uint16_t : MSG_MAX > 255 */
+    uint16_t alen;
     uint8_t  aacc, ana, ataint, actrl;
     uint8_t  acc, na;
     uint8_t  taint;
     uint8_t  badrun;
     uint8_t  excuse;
     uint16_t ok;
-    uint16_t nFixed;   /* mots corrigés (1 bit) */
-    uint16_t nBad;     /* mots non corrigeables */
+    uint16_t nFixed;
+    uint16_t nBad;
     uint16_t step;
     uint16_t dup;
     uint8_t  live;
+    uint16_t nlen;
     char     text[MSG_MAX];
     char     atext[MSG_MAX];
 } sl_t;
 
 typedef struct {
-    uint32_t magic;      /* 4  */
-    uint32_t crc;        /* 4  */
-    uint16_t pool_head;  /* 2  */
-    uint16_t count;      /* 2  */
-    uint16_t head;       /* 2  */
-    uint16_t _pad;       /* 2  = 16 */
+    uint32_t magic;
+    uint32_t crc;
+    uint16_t pool_head;
+    uint16_t count;
+    uint16_t head;
+    uint16_t _pad;
 } pocsag_hdr_t;
 
 _Static_assert(sizeof(pocsag_hdr_t) == 16u, "hdr doit faire 16 octets");
-
-#define POCSAG_META_MAGIC  0x504F4353u     /* "POCS" */
-
 _Static_assert(sizeof(page_t) == 16u, "page_t doit faire 16 octets");
+
+#define POCSAG_META_MAGIC  0x504F4353u
 
 #define POCSAG_POOL_FLASH_ADDR  (POCSAG_PAGES_FLASH_ADDR + MAX_MSGS * (uint32_t)sizeof(page_t))
 #define POCSAG_POOL_SIZE        (POCSAG_NAMES_FLASH_ADDR - POCSAG_POOL_FLASH_ADDR)
@@ -351,24 +250,23 @@ _Static_assert(POCSAG_POOL_FLASH_ADDR < POCSAG_NAMES_FLASH_ADDR,
 _Static_assert(POCSAG_POOL_SIZE < 65536u,
                "offset pool en uint16_t : pool < 64 Ko");
 
-/* MODIF DEC-24 : entrée de nom de capcode (16 o) */
 typedef struct {
-    uint32_t capcode;   /* 0 = entrée libre ; 1..2097151 = valide */
+    uint32_t capcode;
     char     name[POCSAG_NAME_MAX];
 } pocsag_name_t;
 
 _Static_assert(sizeof(pocsag_name_t) == 16u, "pocsag_name_t doit faire 16 octets");
 
-/* MODIF DEC-4.3 : empreinte anti-doublon */
 typedef struct {
-    uint32_t hash;   /* 0 = entrée libre */
-    uint32_t at;     /* tick en secondes (gGlobalSysTickCounter*10/1000) */
+    uint32_t hash;
+    uint32_t at;
 } seen_t;
 
 /* ============================================================
- * État global (RAM minimale)
+ * État global
  * ============================================================ */
 static sl_t          g_sl[NSL_DUAL];
+static char          s_ntext[NSL][MSG_MAX];
 
 static pocsag_hdr_t  g_hdr;
 static bool          g_hdr_dirty;
@@ -376,19 +274,14 @@ static bool          g_hdr_dirty;
 static page_t        g_cur_page;
 static bool          g_cur_valid;
 
-static char          g_pool_ram[MSG_MAX];
-static char          s_merged[MSG_MAX];
+static char          s_buf[MSG_MAX];
 static char          s_old[MSG_MAX];
 
-/* MODIF DEC-4.3 : anneau anti-doublon */
 static seen_t        g_seen[SEEN_SLOTS];
-
-/* MODIF DEC-24 : table des noms de capcodes */
 static pocsag_name_t g_names[POCSAG_NAMES];
 static bool          g_names_dirty;
-static uint32_t      g_capFilter;   /* 0 = tout, sinon capcode filtré */
+static uint32_t      g_capFilter;
 
-/* MODIF : cache RAM des canaux de la scanlist POCSAG */
 static uint32_t      g_chanFreq[POCSAG_MAX_CHANNELS];
 static uint16_t      g_chanCount;
 
@@ -400,8 +293,8 @@ struct {
     bool     keyDown;
     bool     running;
     uint16_t cur;
-    uint8_t  cw;          /* 0 = grande police, 1 = petite police */
-    uint8_t  showNames;   /* 0 = fréquences, 1 = noms des canaux en scan */
+    uint8_t  cw;
+    uint8_t  showNames;
     uint8_t  refresh;
     uint8_t  top, lim;
     uint16_t nOk;
@@ -419,19 +312,23 @@ struct {
     uint8_t  rssiFloor;
     uint16_t rssiCalCount;
     bool     rssiFloorSet;
-    bool     hasUnread;      /* au moins un message non lu */
-    uint32_t ledNextMs;      /* prochain toggle LED */
-    bool     audioOn;        /* touche 1 : audio HP activé */
-    bool     showScan;       /* true = écran SCAN, false = écran messages */
-    bool     filterOn;       /* touche 4 : filtrage des messages actif */
+    bool     hasUnread;
+    uint32_t ledNextMs;
+    bool     audioOn;
+    bool     showScan;
+    bool     filterOn;
+    bool     mikeMode;    /* touche 6 : false = standard, true = Mike */
     sl_t     *sl;
-    uint32_t msgChMask;   /* bit i = canal i ayant reçu un message */
-} g = { .cw = 0, .showNames = 1, .baud = BAUD_1200, .showScan = true, .filterOn = true };
+    uint32_t msgChMask;
+} g = {
+    .cw = 0, .showNames = 1, .baud = BAUD_1200,
+    .showScan = true, .filterOn = true, .mikeMode = false
+};
 
 volatile bool g_pocsagScanStop = false;
 
 /* ============================================================
- * Helpers
+ * Helpers communs
  * ============================================================ */
 static void *pocsag_memset(void *d, int c, size_t n) {
     uint8_t *p = d; while (n) p[--n] = (uint8_t)c; return d;
@@ -440,43 +337,57 @@ static void *pocsag_memcpy(void *d, const void *s, size_t n) {
     uint8_t *p = d; const uint8_t *q = s;
     while (n) { --n; p[n] = q[n]; } return d;
 }
-
-/* MODIF DEC-4.2 : alphanumérique = lettre OU chiffre */
 static bool pocsag_is_alnum(unsigned char c) {
     return ((c | 32u) - 'a') < 26u || (c - '0') < 10u;
 }
+static inline uint32_t pocsag_ticks_ms(void) {
+    return gGlobalSysTickCounter * 10u;
+}
+static bool pocsag_freq_valid(uint32_t f) {
+    return f >= 1400000u && f <= 116000000u;
+}
+static uint16_t pocsag_read_rssi(void) {
+    return (uint16_t)(BK4819_ReadRegister((BK4819_REGISTER_t)REG_67) & 0x01FFu);
+}
 
-/* MODIF DEC-4.3 : FNV-1a sur capcode + fonction + texte */
-static uint32_t pocsag_page_hash(uint32_t ric, unsigned func, const char *t, unsigned n)
-{
+static unsigned slicer_index(const sl_t *m) {
+    unsigned idx = (unsigned)(m - g_sl);
+    return (idx < NSL) ? idx : 0u;
+}
+
+static void printFreq(char *s, uint32_t f) {
+    sprintf(s, "%u.%05u", (unsigned)(f / 100000u), (unsigned)(f % 100000u));
+}
+
+void RemoveTrailZeros(char *s) {
+    char *decimal = strchr(s, '.');
+    if (decimal == NULL) return;
+    char *end = s + strlen(s);
+    while (end > decimal + 1 && end[-1] == '0') *--end = '\0';
+    if (end > decimal && end[-1] == '.') *--end = '\0';
+}
+
+/* ============================================================
+ * Anti-doublon & noms capcodes (mode standard)
+ * ============================================================ */
+static uint32_t pocsag_page_hash(uint32_t ric, unsigned func, const char *t, unsigned n) {
     uint32_t h = 0x811C9DC5u;
-    h = (h ^ (ric & 0xFFu)) * 0x01000193u;
-    h = (h ^ ((ric >> 8) & 0xFFu)) * 0x01000193u;
-    h = (h ^ ((ric >> 16) & 0xFFu)) * 0x01000193u;
-    h = (h ^ ((ric >> 24) & 0xFFu)) * 0x01000193u;
+    for (unsigned s = 0; s < 4u; s++)
+        h = (h ^ ((ric >> (s * 8u)) & 0xFFu)) * 0x01000193u;
     h = (h ^ (func & 0xFFu)) * 0x01000193u;
     for (unsigned i = 0; i < n; i++)
         h = (h ^ (uint8_t)t[i]) * 0x01000193u;
-    return h | 1u;   /* jamais 0 : 0 = entrée libre */
+    return h | 1u;
 }
 
-static inline uint32_t pocsag_ticks_ms(void)
-{
-    return gGlobalSysTickCounter * 10u;
-}
-
-/* MODIF DEC-4.3 : true si page identique vue <= REPEAT_S ; sinon mémorise */
-static bool pocsag_page_repeat(uint32_t hash)
-{
+static bool pocsag_page_repeat(uint32_t hash) {
     const uint32_t now_s = pocsag_ticks_ms() / 1000u;
     for (unsigned i = 0; i < SEEN_SLOTS; i++) {
         if (g_seen[i].hash == hash &&
             (uint32_t)(now_s - g_seen[i].at) <= REPEAT_S)
             return true;
     }
-    /* remplace l'entrée la plus ancienne (ou la première libre) */
-    unsigned oldest = 0;
-    uint32_t oldest_dt = 0;
+    unsigned oldest = 0, oldest_dt = 0;
     bool found = false;
     for (unsigned i = 0; i < SEEN_SLOTS; i++) {
         if (g_seen[i].hash == 0) { oldest = i; found = true; break; }
@@ -488,9 +399,7 @@ static bool pocsag_page_repeat(uint32_t hash)
     return false;
 }
 
-/* MODIF DEC-24 : nom d'un capcode, NULL si inconnu */
-static const char *pocsag_name_of(uint32_t capcode)
-{
+static const char *pocsag_name_of(uint32_t capcode) {
     if (capcode == 0u) return NULL;
     for (unsigned i = 0; i < POCSAG_NAMES; i++) {
         if (g_names[i].capcode == capcode) return g_names[i].name;
@@ -498,11 +407,7 @@ static const char *pocsag_name_of(uint32_t capcode)
     return NULL;
 }
 
-/* ============================================================
- * Accès flash : noms de capcodes (MODIF DEC-24)
- * ============================================================ */
-static void pocsag_names_load(void)
-{
+static void pocsag_names_load(void) {
     uint32_t magic = 0;
     PY25Q16_ReadBuffer(POCSAG_NAMES_FLASH_ADDR, &magic, sizeof(magic));
     if (magic != POCSAG_NAMES_MAGIC) {
@@ -515,15 +420,13 @@ static void pocsag_names_load(void)
                            i * sizeof(pocsag_name_t),
                            &g_names[i], sizeof(pocsag_name_t));
         g_names[i].name[POCSAG_NAME_MAX - 1] = '\0';
-        /* validation : capcode 1..2 097 151, sinon libre */
         if (g_names[i].capcode == 0u || g_names[i].capcode > 2097151u)
             pocsag_memset(&g_names[i], 0, sizeof(pocsag_name_t));
     }
     g_names_dirty = false;
 }
 
-static void pocsag_names_flush(void)
-{
+static void pocsag_names_flush(void) {
     if (!g_names_dirty) return;
     uint32_t magic = POCSAG_NAMES_MAGIC;
     PY25Q16_SectorErase(POCSAG_NAMES_FLASH_ADDR);
@@ -537,10 +440,9 @@ static void pocsag_names_flush(void)
 }
 
 /* ============================================================
- * Accès flash : en-tête et pages
+ * Accès flash : en-tête, pages et pool froid
  * ============================================================ */
-static uint32_t pocsag_hdr_crc(const pocsag_hdr_t *h)
-{
+static uint32_t pocsag_hdr_crc(const pocsag_hdr_t *h) {
     uint32_t c = 0xA5A5A5A5u;
     c ^= (uint32_t)h->pool_head << 16;
     c ^= (uint32_t)h->count;
@@ -548,8 +450,7 @@ static uint32_t pocsag_hdr_crc(const pocsag_hdr_t *h)
     return c;
 }
 
-static void pocsag_hdr_flush(void)
-{
+static void pocsag_hdr_flush(void) {
     if (!g_hdr_dirty) return;
     g_hdr.magic = POCSAG_META_MAGIC;
     g_hdr.crc   = pocsag_hdr_crc(&g_hdr);
@@ -557,8 +458,7 @@ static void pocsag_hdr_flush(void)
     g_hdr_dirty = false;
 }
 
-static void pocsag_hdr_load(void)
-{
+static void pocsag_hdr_load(void) {
     PY25Q16_ReadBuffer(POCSAG_META_FLASH_ADDR, &g_hdr, sizeof(g_hdr));
     if (g_hdr.magic != POCSAG_META_MAGIC || g_hdr.count > MAX_MSGS ||
         g_hdr.crc != pocsag_hdr_crc(&g_hdr)) {
@@ -571,79 +471,54 @@ static void pocsag_hdr_load(void)
     g_cur_valid = false;
 }
 
-static uint16_t pocsag_phys(unsigned k)
-{
+static uint16_t pocsag_phys(unsigned k) {
     return (uint16_t)((g_hdr.head + k) % MAX_MSGS);
 }
 
-/* MODIF : validation q.len à la lecture (robustesse flash) */
-static void pocsag_page_load(unsigned k, page_t *p)
-{
+static void pocsag_page_load(unsigned k, page_t *p) {
     uint16_t phys = pocsag_phys(k);
     PY25Q16_ReadBuffer(POCSAG_PAGES_FLASH_ADDR + (uint32_t)phys * sizeof(page_t),
                        p, sizeof(page_t));
-    if (p->len > MSG_MAX) p->len = MSG_MAX;   /* clamp */
+    if (p->len > MSG_MAX) p->len = MSG_MAX;
 }
 
-static void pocsag_page_store_phys(uint16_t phys, const page_t *p)
-{
+static void pocsag_page_store_phys(uint16_t phys, const page_t *p) {
     PY25Q16_WriteBuffer(POCSAG_PAGES_FLASH_ADDR + (uint32_t)phys * sizeof(page_t),
                         p, sizeof(page_t), false);
 }
 
-static void pocsag_cur_load(void)
-{
+static void pocsag_cur_load(void) {
     if (g_cur_valid || !g_hdr.count) return;
     if (g.cur >= g_hdr.count) g.cur = g_hdr.count - 1u;
     pocsag_page_load(g.cur, &g_cur_page);
     g_cur_valid = true;
 }
 
-/* ============================================================
- * Accès flash : pool froid (lecture/écriture contiguës, circulaire)
- * ============================================================ */
-static void pocsag_pool_read(uint16_t off, char *dst, unsigned n)
-{
+static void pocsag_pool_io(uint16_t off, char *buf, unsigned n, bool write) {
     while (n) {
         unsigned chunk = n;
         if ((uint32_t)off + chunk > POCSAG_POOL_SIZE)
             chunk = (unsigned)(POCSAG_POOL_SIZE - off);
-        PY25Q16_ReadBuffer(POCSAG_POOL_FLASH_ADDR + off, dst, chunk);
-        dst += chunk; off = 0; n -= chunk;
+        if (write)
+            PY25Q16_WriteBuffer(POCSAG_POOL_FLASH_ADDR + off, buf, chunk, false);
+        else
+            PY25Q16_ReadBuffer(POCSAG_POOL_FLASH_ADDR + off, buf, chunk);
+        buf += chunk;
+        off = 0;
+        n -= chunk;
     }
 }
 
-static void pocsag_pool_write(uint16_t off, const char *src, unsigned n)
-{
-    while (n) {
-        unsigned chunk = n;
-        if ((uint32_t)off + chunk > POCSAG_POOL_SIZE)
-            chunk = (unsigned)(POCSAG_POOL_SIZE - off);
-        PY25Q16_WriteBuffer(POCSAG_POOL_FLASH_ADDR + off, src, chunk, false);
-        src += chunk; off = 0; n -= chunk;
-    }
+static inline void pocsag_pool_read(uint16_t off, char *dst, unsigned n) {
+    pocsag_pool_io(off, dst, n, false);
 }
 
-/* MODIF : KEY_2 n'efface plus 6 secteurs (usure flash). */
-static void pocsag_flash_wipe(void)
-{
-    /* On réinitialise seulement l'en-tête : le pool et l'anneau se
-     * réécrivent au fil des pages ; le contenu obsolète est ignoré
-     * puisque count = 0. Économise 6 erase de 4 Ko à chaque KEY_2. */
-    pocsag_memset(&g_hdr, 0, sizeof(g_hdr));
-    g_hdr.magic = POCSAG_META_MAGIC;
-    g_hdr_dirty = true;
-    pocsag_hdr_flush();
-    g.cur = 0;
-    g_cur_valid = false;
-    /* MODIF DEC-4.3 : l'anti-doublon est vidé aussi */
-    pocsag_memset(g_seen, 0, sizeof(g_seen));
+static inline void pocsag_pool_write(uint16_t off, const char *src, unsigned n) {
+    pocsag_pool_io(off, (char *)src, n, true);
 }
 
-/* Alloue un nouveau segment dans le pool circulaire. Retourne l'offset alloué. */
-static uint16_t pocsag_pool_alloc(unsigned n)
-{
-    if (n > POCSAG_POOL_SIZE) n = POCSAG_POOL_SIZE;  /* MODIF : garde-fou */
+static uint16_t pocsag_pool_alloc(unsigned n) {
+    if (n > POCSAG_POOL_SIZE) n = POCSAG_POOL_SIZE;
     if ((uint32_t)g_hdr.pool_head + n > POCSAG_POOL_SIZE)
         g_hdr.pool_head = 0;
     uint16_t off = g_hdr.pool_head;
@@ -651,8 +526,22 @@ static uint16_t pocsag_pool_alloc(unsigned n)
     return off;
 }
 
+static void pocsag_flash_wipe(void) {
+    if (g.mikeMode) {
+        for (uint32_t a = POCSAG_FLASH_BASE; a < POCSAG_FLASH_END; a += SECTOR_SIZE)
+            PY25Q16_SectorErase(a);
+    }
+    pocsag_memset(&g_hdr, 0, sizeof(g_hdr));
+    g_hdr.magic = POCSAG_META_MAGIC;
+    g_hdr_dirty = true;
+    pocsag_hdr_flush();
+    g.cur = 0;
+    g_cur_valid = false;
+    pocsag_memset(g_seen, 0, sizeof(g_seen));
+}
+
 /* ============================================================
- * Capture audio PA4
+ * Capture audio PA4 & compteur 48 MHz
  * ============================================================ */
 #define APP_AFC_ADC_CH_PA4  4u
 #define APP_AFC_SMP4_POS    12u
@@ -665,19 +554,16 @@ static struct {
     bool     open;
 } g_afc;
 
-static void pocsag_afc_select_pa4(void)
-{
+static void pocsag_afc_select_pa4(void) {
     ADC1->SMPR3 = (g_afc.smpr3 & ~(7u << APP_AFC_SMP4_POS)) |
                   (((g_afc.smpr3 >> APP_AFC_SMP8_POS) & 7u) << APP_AFC_SMP4_POS);
     ADC1->SQR3  = (g_afc.sqr3 & ~0x1Fu) | APP_AFC_ADC_CH_PA4;
 }
-static void pocsag_afc_select_battery(void)
-{
+static void pocsag_afc_select_battery(void) {
     ADC1->SQR3  = g_afc.sqr3;
     ADC1->SMPR3 = g_afc.smpr3;
 }
-static void pocsag_af_capture_open(void)
-{
+static void pocsag_af_capture_open(void) {
     if (g_afc.open) return;
     g_afc.moder = GPIOA->MODER;
     g_afc.rcc   = RCC->APBENR1;
@@ -693,14 +579,12 @@ static void pocsag_af_capture_open(void)
     DAC1->SWTRIGR = 1u;
     pocsag_afc_select_pa4();
 }
-static uint16_t pocsag_af_capture_sample(void)
-{
+static uint16_t pocsag_af_capture_sample(void) {
     ADC1->CR2 |= ADC_CR2_SWSTART | ADC_CR2_EXTTRIG;
     for (uint16_t n = 0; !(ADC1->SR & ADC_SR_EOC) && n < 2000u; n++) {}
     return (uint16_t)(ADC1->DR & 0x0FFFu);
 }
-static void pocsag_af_capture_close(void)
-{
+static void pocsag_af_capture_close(void) {
     if (!g_afc.open) return;
     g_afc.open = false;
     pocsag_afc_select_battery();
@@ -709,25 +593,20 @@ static void pocsag_af_capture_close(void)
     RCC->APBENR1  = g_afc.rcc;
     GPIOA->MODER  = g_afc.moder;
 }
-static bool pocsag_afc_yield_adc(void)
-{
+static bool pocsag_afc_yield_adc(void) {
     if (!g_afc.open) return false;
     pocsag_afc_select_battery();
     return true;
 }
 static void pocsag_afc_resume_adc(void) { pocsag_afc_select_pa4(); }
 
-/* ============================================================
- * Compteur 48 MHz
- * ============================================================ */
 #define APP_CYC_HZ                 48000000u
 #define APP_CYC_DIAGNOSTIC_WRAP_S  10u
 #define APP_CYC_DIAGNOSTIC_START \
     (0u - APP_CYC_HZ * APP_CYC_DIAGNOSTIC_WRAP_S)
 static uint32_t g_cyc_base;
 
-static uint32_t pocsag_cycles_raw(void)
-{
+static uint32_t pocsag_cycles_raw(void) {
     uint32_t tick, val;
     do {
         tick = gGlobalSysTickCounter;
@@ -739,36 +618,21 @@ static uint32_t pocsag_cycles_raw(void)
     }
     return tick * (SysTick->LOAD + 1u) + (SysTick->LOAD - val);
 }
-static uint32_t pocsag_cycles_48mhz(void)
-{
+static uint32_t pocsag_cycles_48mhz(void) {
     return pocsag_cycles_raw() + g_cyc_base;
 }
 
 /* ============================================================
- * Accès matériel
+ * Scan & canaux
  * ============================================================ */
-
-
-static uint16_t pocsag_read_rssi(void)
-{
-    return (uint16_t)(BK4819_ReadRegister((BK4819_REGISTER_t)REG_67) & 0x01FFu);
-}
-
-/* ============================================================
- * Scan (canaux de la scanlist relus à la volée)
- * ============================================================ */
-static uint32_t pocsag_channel_freq(uint16_t ch)
-{
+static uint32_t pocsag_channel_freq(uint16_t ch) {
     uint32_t freq = 0;
-    PY25Q16_ReadBuffer(ADRESS_CHANNELS + (uint32_t)ch * 16,
-                       &freq, sizeof(freq));
-    if (freq == 0xFFFFFFFFu) return 0u;
-    if (freq < 1400000u || freq > 116000000u) return 0u;
+    PY25Q16_ReadBuffer(ADRESS_CHANNELS + (uint32_t)ch * 16, &freq, sizeof(freq));
+    if (freq == 0xFFFFFFFFu || !pocsag_freq_valid(freq)) return 0u;
     return freq;
 }
 
-static bool pocsag_name_match(const char *n, const char *name)
-{
+static bool pocsag_name_match(const char *n, const char *name) {
     uint8_t k = 0;
     while (name[k] != '\0') {
         if (k >= 10) return false;
@@ -781,22 +645,20 @@ static bool pocsag_name_match(const char *n, const char *name)
     }
     return true;
 }
-static int8_t pocsag_find_scanlist(const char *name)
-{
+
+static int8_t pocsag_find_scanlist(const char *name) {
     for (uint8_t i = 0; i < MR_CHANNELS_LIST; i++)
         if (pocsag_name_match(gListName[i], name)) return (int8_t)i;
     return -1;
 }
-static bool pocsag_channel_in_list(uint16_t ch, int8_t listIdx)
-{
+
+static bool pocsag_channel_in_list(uint16_t ch, int8_t listIdx) {
     ChannelAttributes_t att;
     MR_LoadChannelAttributesFromFlash(ch, &att);
     return (int8_t)(att.scanlist - 1) == listIdx;
 }
 
-/* MODIF : charge les canaux dans le cache RAM g_chanFreq */
-static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated)
-{
+static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated) {
     g_chanCount = 0;
     if (truncated) *truncated = false;
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
@@ -812,145 +674,263 @@ static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated)
     return g_chanCount;
 }
 
-/* MODIF : utilise le cache RAM (plus de relecture flash) */
-static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx)
-{
+static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx) {
+    if (g.mikeMode) {
+        uint16_t n = 0;
+        for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
+            uint32_t freq = pocsag_channel_freq(ch);
+            if (freq && pocsag_channel_in_list(ch, listIdx)) {
+                if (n == idx) return freq;
+                n++;
+            }
+        }
+        return 0;
+    }
     (void)listIdx;
-    if (idx >= g_chanCount) return 0u;
-    return g_chanFreq[idx];
+    return (idx < g_chanCount) ? g_chanFreq[idx] : 0u;
+}
+
+static uint8_t LookupChannelModulation(uint16_t ch) {
+    uint8_t tmp;
+    uint8_t data[8];
+    uint32_t address = (uint32_t)ADRESS_CHANNELS + ((uint32_t)ch * 16U) + 8U;
+
+    PY25Q16_ReadBuffer(address, data, sizeof(data));
+
+    tmp = data[3] >> 4;
+#ifdef MODULATION_UKNOWN
+    if (tmp >= MODULATION_UKNOWN)
+        tmp = MODULATION_FM;
+#endif
+
+    uint8_t channelBandwidth;
+    if (data[4] == 0xFFu) {
+        channelBandwidth = BK4819_FILTER_BW_WIDE;
+    } else {
+        const uint8_t d4 = data[4];
+        channelBandwidth = (uint8_t)!!((d4 >> 1) & 1u);
+        if (channelBandwidth != BK4819_FILTER_BW_WIDE)
+            channelBandwidth = (uint8_t)(((d4 >> 5) & 3u) + 1u);
+    }
+    (void)channelBandwidth;
+
+    tmp = data[6];
+#ifdef STEP_N_ELEM
+    if (tmp >= STEP_N_ELEM)
+        tmp = STEP_12_5kHz;
+#endif
+    (void)tmp;
+
+    return (uint8_t)(data[3] >> 4);
+}
+
+static uint8_t pocsag_channel_mod_at(int8_t listIdx, uint16_t idx) {
+    uint16_t n = 0;
+    for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
+        uint32_t freq = pocsag_channel_freq(ch);
+        if (freq && pocsag_channel_in_list(ch, listIdx)) {
+            if (n == idx) return LookupChannelModulation(ch);
+            n++;
+        }
+    }
+    return MODULATION_FM;
 }
 
 /* ============================================================
- * Décodage (app POCSAG RX, inchangé + comptage BCH)
+ * Décodage BCH & slicers communs
  * ============================================================ */
-static bool preferAlpha(const sl_t *m, unsigned nn){
-    if(m->func != FUNC_NUMERIC || m->alen < AUTO_MIN_ALPHA) return false;
+static unsigned ones(uint32_t v) {
+    unsigned n = 0;
+    for (; v; v &= v - 1u) n++;
+    return n;
+}
+
+static uint32_t syndrome(uint32_t cw) {
+    uint32_t r = cw >> 1;
+    for (unsigned i = 30; i >= 10u; i--)
+        if (r & (1u << i)) r ^= GEN << (i - 10u);
+    return r;
+}
+
+static unsigned fix(uint32_t *pcw) {
+    uint32_t cw = *pcw, s = syndrome(cw);
+    unsigned q = 1;
+    if (s) {
+        uint32_t t = 1;
+        unsigned i = 1;
+        while (t != s) {
+            t <<= 1;
+            if (t & 0x400u) t ^= GEN;
+            if (++i > 31u) return 0;
+        }
+        cw ^= 1u << i;
+        q = 2;
+    }
+    if (ones(cw) & 1u) {
+        if (s) return 0;
+        cw ^= 1u;
+        q = 2;
+    }
+    *pcw = cw;
+    return q;
+}
+
+static void addc(sl_t *m, unsigned ch) {
+    if (m->len < MSG_MAX) m->text[m->len++] = (char)ch;
+}
+static void adda(sl_t *m, unsigned ch) {
+    if (m->alen < MSG_MAX) m->atext[m->alen++] = (char)ch;
+}
+static void addn(sl_t *m, unsigned ch) {
+    unsigned idx = slicer_index(m);
+    if (m->nlen < MSG_MAX) s_ntext[idx][m->nlen++] = (char)ch;
+}
+
+static void pocsag_reset_slicer_common(sl_t *m, uint8_t num, uint16_t baud) {
+    pocsag_memset(m, 0, sizeof(*m));
+    m->num  = num;
+    m->word = HUNT;
+    m->step = (baud == BAUD_512) ? STEP_512 : STEP_1200;
+    m->dup  = (baud == BAUD_512) ? DUP_512  : DUP_1200;
+}
+
+/* ============================================================
+ * Décodage — Mode Mike (pocsag_mike1337.c)
+ * ============================================================ */
+static int mikeScoreText(const char *text, unsigned len, bool isAlpha) {
+    if (len == 0) return -1000;
+
+    int score = 0;
+    unsigned letters = 0, spaces = 0, words = 0, run = 0, gaps = 0;
+
+    for (unsigned i = 0; i < len; i++) {
+        unsigned ch = (uint8_t)text[i];
+        if (ch == GAP) { gaps++; continue; }
+
+        if (isAlpha) {
+            if ((ch | 32u) - 'a' < 26u) { score += 3; letters++; run++; continue; }
+            if (run >= 2u) words++;
+            run = 0;
+            if (ch == ' ') { score++; spaces++; }
+            else if (ch >= 32 && ch < 127) { score += 1; }
+            else { score -= 5; }
+        } else {
+            if (ch - '0' < 10u) score += 1;
+            else if (ch == '*' || ch == 'U' || ch == ' ' || ch == '-' || ch == ')' || ch == '(') score += 1;
+            else score -= 3;
+        }
+    }
+    if (run >= 2u) words++;
+    if (gaps * 2 > len) score -= 50;
+
+    if (isAlpha) {
+        if (letters >= 3 && spaces >= 1 && words >= 1) score += 20;
+        if (letters * 2 >= (int)len && letters >= 2) score += 15;
+    }
+    return score;
+}
+
+static void mikeSelectBestDecoding(sl_t *m) {
+    if (m->func != FUNC_NUMERIC) return;
+    const char *nt = s_ntext[slicer_index(m)];
+    if (m->alen == 0) {
+        m->alpha = 0;
+        m->len = m->nlen;
+        return;
+    }
+
+    unsigned alphaInvalid = 0, alphaLetters = 0;
+    for (unsigned i = 0; i < m->alen; i++) {
+        unsigned ch = (uint8_t)m->atext[i];
+        if (ch == GAP || ch < 32 || ch >= 127) alphaInvalid++;
+        if ((ch | 32u) - 'a' < 26u) alphaLetters++;
+    }
+
+    unsigned alphaSpaces = 0, alphaWords = 0, alphaRun = 0;
+    for (unsigned i = 0; i < m->alen; i++) {
+        unsigned ch = (uint8_t)m->atext[i];
+        if (ch == GAP) continue;
+        char c = (char)ch;
+        if (c == ' ') {
+            alphaSpaces++;
+            if (alphaRun >= 2u) alphaWords++;
+            alphaRun = 0;
+        } else if (c >= 32 && c < 127 && ((c | 32u) - 'a') >= 26u) {
+            alphaRun = 0;
+        } else if (c >= 32 && c < 127) {
+            alphaRun++;
+        }
+    }
+    if (alphaRun >= 2u) alphaWords++;
+
+    int alphaScore = mikeScoreText(m->atext, m->alen, true);
+    int numericScore = mikeScoreText(nt, m->nlen, false);
+
+    bool alphaValid = (m->alen > m->nlen * 0.5);
+    bool hasAlphaStructure = (alphaLetters >= 2 && alphaSpaces >= 1 && alphaWords >= 1);
+    bool hasManyLetters = (alphaLetters > m->alen * 0.2 && alphaLetters >= 2);
+
+    bool numericHasAlphaChars = false;
+    for (unsigned i = 0; i < m->nlen && !numericHasAlphaChars; i++) {
+        char c = nt[i];
+        if (c == 'U' || c == 'u' || c == '*') numericHasAlphaChars = true;
+    }
+
+    if ((alphaScore > numericScore && alphaValid) ||
+        hasAlphaStructure ||
+        (hasManyLetters && alphaInvalid * 2 < m->alen) ||
+        (m->nBad == 0 && m->nFixed <= 2 && alphaLetters >= 1) ||
+        (alphaLetters >= 2 && numericHasAlphaChars)) {
+        m->alpha = 1;
+        pocsag_memcpy(m->text, m->atext, m->alen);
+        m->len = m->alen;
+    } else {
+        m->alpha = 0;
+        pocsag_memcpy(m->text, nt, m->nlen);
+        m->len = m->nlen;
+    }
+}
+
+/* ============================================================
+ * Décodage — Mode Standard (pocsag.c)
+ * ============================================================ */
+static bool preferAlpha(const sl_t *m, unsigned nn) {
+    if (m->func != FUNC_NUMERIC || m->alen < AUTO_MIN_ALPHA) return false;
     int score = -(int)m->actrl * 8, letters = 0;
     unsigned spaces = 0, words = 0, run = 0;
-    for(unsigned i = 0; i < m->alen; i++){
+    for (unsigned i = 0; i < m->alen; i++) {
         unsigned ch = (uint8_t)m->atext[i];
-        if(ch == GAP) continue;
-        if((ch | 32u) - 'a' < 26u){ score += 3; letters++; run++; continue; }
-        if(run >= 2u) words++;
+        if (ch == GAP) continue;
+        if ((ch | 32u) - 'a' < 26u) { score += 3; letters++; run++; continue; }
+        if (run >= 2u) words++;
         run = 0;
-        if(ch == ' '){ score++; spaces++; }
+        if (ch == ' ') { score++; spaces++; }
         else return false;
     }
-    if(run >= 2u) words++;
-    for(unsigned i = 0; i < nn; i++){
+    if (run >= 2u) words++;
+    for (unsigned i = 0; i < nn; i++) {
         unsigned ch = (uint8_t)m->text[i];
-        if(ch == GAP) continue;
-        if(ch - '0' < 10u) score -= 2;
-        else if(ch == ' ' || ch == '-') score--;
+        if (ch == GAP) continue;
+        if (ch - '0' < 10u) score -= 2;
+        else if (ch == ' ' || ch == '-') score--;
         else score += 4;
     }
     return (unsigned)letters >= AUTO_MIN_LETTERS && spaces >= 2u && words >= 3u &&
            (unsigned)letters * 3u >= m->alen * 2u && score >= AUTO_MARGIN;
 }
 
-static void closePage(sl_t *m){
-    if(!m->has) return;
-    m->has = 0;
-    unsigned nn = m->len;
-    while(nn && m->text[nn - 1u] == ' ') nn--;
-    m->alpha = (uint8_t)preferAlpha(m, nn);
-    if(m->alpha){
-        pocsag_memcpy(m->text, m->atext, m->alen);
-        m->len = m->alen;
+static void storeNewPage(const sl_t *m, const uint8_t *t, unsigned n, uint8_t lost) {
+    unsigned msg_len = (g.mikeMode && n == 0) ? 1u : n;
+    uint16_t current_offset = pocsag_pool_alloc(msg_len);
+
+    if (g.mikeMode && n == 0) {
+        s_buf[0] = (char)(lost ? '?' : ' ');
+        pocsag_pool_write(current_offset, s_buf, 1u);
+    } else {
+        for (unsigned i = 0; i < n; i++)
+            s_buf[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
+        pocsag_pool_write(current_offset, s_buf, n);
     }
-
-    const uint8_t *t = (const uint8_t *)m->text;
-    unsigned n = m->len, gaps = 0;
-    while(n && (t[n - 1u] == GAP || (m->func == FUNC_NUMERIC && t[n - 1u] == ' ')))
-        n--;
-    for(unsigned i = 0; i < n; i++) gaps += (t[i] == GAP);
-
-    if (g.filterOn) {
-        if(m->func == FUNC_NUMERIC && n > 0u && !m->alpha)
-            return;
-        /* MODIF DEC-4.2 : tone-only gardé si capcode filtré/nommé */
-        bool named  = (pocsag_name_of(m->ric) != NULL);
-        bool filt   = (g_capFilter != 0u && m->ric == g_capFilter);
-        if (n == 0u && !named && !filt)
-            return;
-        if(n > 0u && n < POCSAG_MIN_MSG_LEN) return;
-        if(2u * gaps > n) return;
-        if(m->nBad + m->nFixed > 16u && m->nFixed * 2u > m->nBad + m->nFixed)
-            return;
-
-        /* MODIF DEC-4.2 : au moins un alphanumérique (lettre OU chiffre) */
-        unsigned alnum = 0;
-        for (unsigned i = 0; i < n; i++) {
-            unsigned ch = (uint8_t)t[i];
-            if (ch == GAP) continue;
-            if (pocsag_is_alnum((unsigned char)ch)) alnum++;
-        }
-        if (n > 0u && alnum == 0u) return;
-    }
-
-    /* MODIF DEC-4.3 : anti-doublon avant écriture flash */
-    {
-        uint32_t h = pocsag_page_hash(m->ric, m->func, m->text, n);
-        if (pocsag_page_repeat(h)) {
-            /* répétition : ni toast, ni compteur, ni flash */
-            return;
-        }
-    }
-
-    g.redraw |= REDRAW_FRAME;
-    int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-    if (listIdx >= 0) {
-        for (uint16_t k = 0; k < g.nCh && k < 32u; k++) {
-            if (pocsag_channel_freq_at(listIdx, k) == g.current_freq) {
-                g.msgChMask |= (1u << k);
-                break;
-            }
-        }
-    }
-    for(unsigned j = 0; j < g_hdr.count && j < 8u; j++){
-        page_t q;
-        pocsag_page_load(j, &q);   /* q.len clampé */
-        if(q.ric != m->ric || PAGE_GET_FUNC(&q) != m->func) continue;
-
-        unsigned out_len = (q.len > n) ? q.len : n;
-        if (out_len > MSG_MAX) out_len = MSG_MAX;   /* MODIF : garde-fou */
-
-        for (unsigned i = 0; i < out_len; i++) {
-            if (i < n)
-                s_merged[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
-            else
-                s_merged[i] = '?';
-        }
-
-        unsigned rn = (q.len < out_len) ? q.len : out_len;
-        pocsag_pool_read(q.offset, s_old, rn);
-        for (unsigned i = 0; i < rn; i++) {
-            if (s_old[i] != '?' && (uint8_t)s_old[i] != GAP) {
-                if (i >= n || s_merged[i] == '?')
-                    s_merged[i] = s_old[i];
-            }
-        }
-
-        if (PAGE_GET_ALPHA(&q) != m->alpha && !m->alpha) return;
-        if (m->alpha) page_set_alpha(&q, 1);
-
-        uint16_t new_off = pocsag_pool_alloc(out_len);
-        pocsag_pool_write(new_off, s_merged, out_len);
-        q.offset = new_off;
-        q.len = (uint16_t)out_len;
-        /* MODIF DEC-4.5 : flag page longue */
-        page_set_long(&q, (out_len > PART_TEXT) ? 1u : 0u);
-        pocsag_page_store_phys(pocsag_phys(j), &q);
-        g_hdr_dirty = true;
-        pocsag_hdr_flush();
-        if (j == 0) g_cur_valid = false;
-        return;
-    }
-
-    uint16_t current_offset = pocsag_pool_alloc(n);
-    for(unsigned i = 0; i < n; i++)
-        g_pool_ram[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
-    pocsag_pool_write(current_offset, g_pool_ram, n);
 
     g_hdr.head = (uint16_t)((g_hdr.head + MAX_MSGS - 1u) % MAX_MSGS);
     if (g_hdr.count < MAX_MSGS) g_hdr.count++;
@@ -965,8 +945,8 @@ static void closePage(sl_t *m){
     page_set_func(&p, m->func);
     page_set_alpha(&p, m->alpha);
     page_set_baud(&p, (g.baud == BAUD_512) ? 1u : 0u);
-    /* MODIF DEC-4.5 : flag page longue */
-    page_set_long(&p, (n > PART_TEXT) ? 1u : 0u);
+    if (!g.mikeMode)
+        page_set_long(&p, (n > PART_TEXT) ? 1u : 0u);
     pocsag_page_store_phys(g_hdr.head, &p);
 
     g.nOk++;
@@ -978,93 +958,287 @@ static void closePage(sl_t *m){
     pocsag_hdr_flush();
 }
 
-static unsigned ones(uint32_t v){
-    unsigned n = 0;
-    for(; v; v &= v - 1u) n++;
-    return n;
-}
-static uint32_t syndrome(uint32_t cw){
-    uint32_t r = cw >> 1;
-    for(unsigned i = 30; i >= 10u; i--) if(r & (1u << i)) r ^= GEN << (i - 10u);
-    return r;
-}
-static unsigned fix(uint32_t *pcw){
-    uint32_t cw = *pcw, s = syndrome(cw);
-    unsigned q = 1;
-    if(s){
-        uint32_t t = 1;
-        unsigned i = 1;
-        while(t != s){
-            t <<= 1;
-            if(t & 0x400u) t ^= GEN;
-            if(++i > 31u) return 0;
+static void closePage(sl_t *m) {
+    if (!m->has) return;
+    m->has = 0;
+
+    unsigned nn = m->len;
+    while (nn && m->text[nn - 1u] == ' ') nn--;
+
+    if (g.mikeMode) {
+        if (m->func == FUNC_NUMERIC)
+            mikeSelectBestDecoding(m);
+        nn = m->len;
+        while (nn && m->text[nn - 1u] == ' ') nn--;
+        m->len = nn;
+    } else {
+        m->alpha = (uint8_t)preferAlpha(m, nn);
+        if (m->alpha) {
+            pocsag_memcpy(m->text, m->atext, m->alen);
+            m->len = m->alen;
         }
-        cw ^= 1u << i;
-        q = 2;
     }
-    if(ones(cw) & 1u){
-        if(s) return 0;
-        cw ^= 1u;
-        q = 2;
+
+    const uint8_t *t = (const uint8_t *)m->text;
+    unsigned n = m->len, gaps = 0;
+    uint8_t lost = 0;
+    while (n && (t[n - 1u] == GAP || (m->func == FUNC_NUMERIC && t[n - 1u] == ' '))) {
+        lost |= (uint8_t)(t[--n] == GAP);
     }
-    *pcw = cw;
-    return q;
+    for (unsigned i = 0; i < n; i++) gaps += (t[i] == GAP);
+
+    if (g.filterOn) {
+        if (g.mikeMode) {
+            if (!n || 2u * gaps > n || n < POCSAG_MIN_MSG_LEN) return;
+            if (m->nBad + m->nFixed > 8u && m->nFixed * 2u > m->nBad + m->nFixed)
+                return;
+            unsigned letters = 0;
+            for (unsigned i = 0; i < n; i++) {
+                unsigned ch = (uint8_t)t[i];
+                if (ch == GAP) continue;
+                if ((ch | 32u) - 'a' < 26u) letters++;
+            }
+            if (letters == 0u && !m->alpha) return;
+        } else {
+            if (m->func == FUNC_NUMERIC && n > 0u && !m->alpha)
+                return;
+            bool named = (pocsag_name_of(m->ric) != NULL);
+            bool filt  = (g_capFilter != 0u && m->ric == g_capFilter);
+            if (n == 0u && !named && !filt)
+                return;
+            if (n > 0u && n < POCSAG_MIN_MSG_LEN) return;
+            if (2u * gaps > n) return;
+            if (m->nBad + m->nFixed > 16u && m->nFixed * 2u > m->nBad + m->nFixed)
+                return;
+            unsigned alnum = 0;
+            for (unsigned i = 0; i < n; i++) {
+                unsigned ch = (uint8_t)t[i];
+                if (ch == GAP) continue;
+                if (pocsag_is_alnum((unsigned char)ch)) alnum++;
+            }
+            if (n > 0u && alnum == 0u) return;
+        }
+    }
+
+    if (!g.mikeMode) {
+        uint32_t h = pocsag_page_hash(m->ric, m->func, m->text, n);
+        if (pocsag_page_repeat(h)) return;
+    }
+
+    g.redraw |= REDRAW_FRAME;
+
+    if (!g.mikeMode) {
+        int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
+        if (listIdx >= 0) {
+            for (uint16_t k = 0; k < g.nCh && k < 32u; k++) {
+                if (pocsag_channel_freq_at(listIdx, k) == g.current_freq) {
+                    g.msgChMask |= (1u << k);
+                    break;
+                }
+            }
+        }
+    }
+
+    unsigned maxMergeScan = g.mikeMode ? 2u : 8u;
+    for (unsigned j = 0; j < g_hdr.count && j < maxMergeScan; j++) {
+        page_t q;
+        pocsag_page_load(j, &q);
+        if (q.ric != m->ric || PAGE_GET_FUNC(&q) != m->func) continue;
+
+        if (g.mikeMode) {
+            for (unsigned i = 0; i < n; i++)
+                s_buf[i] = ((uint8_t)t[i] == GAP) ? '?' : (char)t[i];
+
+            if (PAGE_GET_ALPHA(&q) != m->alpha) {
+                if (!m->alpha) return;
+                page_set_alpha(&q, 1);
+                q.len = (uint16_t)n;
+                pocsag_pool_write(q.offset, s_buf, n);
+                pocsag_page_store_phys(pocsag_phys(j), &q);
+                g_hdr_dirty = true;
+                pocsag_hdr_flush();
+                if (j == 0) g_cur_valid = false;
+                return;
+            }
+
+            pocsag_pool_read(q.offset, s_old, n);
+            for (unsigned i = 0; i < n; i++)
+                if (i < q.len && s_old[i] != '?' && (uint8_t)s_old[i] != GAP)
+                    s_buf[i] = s_old[i];
+            pocsag_pool_write(q.offset, s_buf, n);
+            if (n > q.len) q.len = (uint16_t)n;
+            pocsag_page_store_phys(pocsag_phys(j), &q);
+            g_hdr_dirty = true;
+            pocsag_hdr_flush();
+            if (j == 0) g_cur_valid = false;
+            return;
+        } else {
+            unsigned out_len = (q.len > n) ? q.len : n;
+            if (out_len > MSG_MAX) out_len = MSG_MAX;
+
+            for (unsigned i = 0; i < out_len; i++)
+                s_buf[i] = (i < n && (uint8_t)t[i] != GAP) ? (char)t[i] : '?';
+
+            unsigned rn = (q.len < out_len) ? q.len : out_len;
+            pocsag_pool_read(q.offset, s_old, rn);
+            for (unsigned i = 0; i < rn; i++) {
+                if (s_old[i] != '?' && (uint8_t)s_old[i] != GAP) {
+                    if (i >= n || s_buf[i] == '?')
+                        s_buf[i] = s_old[i];
+                }
+            }
+
+            if (PAGE_GET_ALPHA(&q) != m->alpha && !m->alpha) return;
+            if (m->alpha) page_set_alpha(&q, 1);
+
+            uint16_t new_off = pocsag_pool_alloc(out_len);
+            pocsag_pool_write(new_off, s_buf, out_len);
+            q.offset = new_off;
+            q.len = (uint16_t)out_len;
+            page_set_long(&q, (out_len > PART_TEXT) ? 1u : 0u);
+            pocsag_page_store_phys(pocsag_phys(j), &q);
+            g_hdr_dirty = true;
+            pocsag_hdr_flush();
+            if (j == 0) g_cur_valid = false;
+            return;
+        }
+    }
+
+    storeNewPage(m, t, n, lost);
 }
 
-static const char NUMERIC[16] = {'0','1','2','3','4','5','6','7','8','9','*','U',' ','-',')','('};
-
-static void addc(sl_t *m, unsigned ch){
-    if(m->len < MSG_MAX) m->text[m->len++] = (char)ch;
-}
-static void adda(sl_t *m, unsigned ch){
-    if(m->alen < MSG_MAX) m->atext[m->alen++] = (char)ch;
-}
-static void codeword(sl_t *m, uint32_t cw){
+static void codeword(sl_t *m, uint32_t cw) {
     unsigned good = fix(&cw);
-        unsigned n = m->func == FUNC_NUMERIC ? 4u : 7u;
-    if(!good || cw + 1u < 2u){
+
+    if (g.mikeMode) {
+        if (!good) {
+            m->nBad++;
+            m->dirty = DIRTY_WORDS;
+        } else {
+            if (good == 2u) m->nFixed++;
+            if (m->dirty) {
+                m->dirty--;
+                if (good == 2u) good = 0;
+            }
+        }
+
+        bool decodeAlpha   = (m->func == FUNC_NUMERIC) || (m->func == 3);
+        bool decodeNumeric = (m->func == FUNC_NUMERIC);
+
+        if (!good || cw + 1u < 2u) {
+            if (!m->has) return;
+            if (++m->badrun >= BAD_RUN) { closePage(m); return; }
+
+            if (decodeAlpha) {
+                unsigned left = m->ana + 20u;
+                for (; left >= 7u; left -= 7u) adda(m, GAP);
+                m->ana = (uint8_t)left;
+                m->aacc = 0;
+                m->ataint = left != 0u;
+            }
+            if (decodeNumeric) {
+                unsigned left = m->na + 20u;
+                for (; left >= 4u; left -= 4u) addn(m, GAP);
+                m->na = (uint8_t)left;
+                m->acc = 0;
+                m->taint = left != 0u;
+            }
+            return;
+        }
+
+        m->ok++;
+        m->live = 1;
+        if (cw == IDLE) { closePage(m); return; }
+        if (cw >> 31) {
+            if (!m->has) return;
+            m->badrun = 0;
+            for (unsigned i = 30; i > 10u; i--) {
+                unsigned bit = (cw >> i) & 1u;
+                if (decodeAlpha) {
+                    m->aacc |= (uint8_t)(bit << m->ana);
+                    if (++m->ana == 7u) {
+                        unsigned ch = m->aacc;
+                        if (m->ataint) adda(m, GAP);
+                        else if (ch < 128u) adda(m, ALPHA[ch]);
+                        else if (m->actrl < 255u) m->actrl++;
+                        m->ataint = 0;
+                        m->aacc = m->ana = 0;
+                    }
+                }
+                if (decodeNumeric) {
+                    m->acc |= (uint8_t)(bit << m->na);
+                    if (++m->na == 4u) {
+                        unsigned ch = (uint8_t)NUMERIC[m->acc];
+                        if (m->taint) addn(m, GAP);
+                        else if (ch - 32u < 95u) addn(m, ch);
+                        m->taint = 0;
+                        m->acc = m->na = 0;
+                    }
+                }
+            }
+            return;
+        }
+
+        closePage(m);
+        m->ric = (((cw >> 13) & 0x3FFFFu) << 3) | (m->word >> 1);
+        m->func = (uint8_t)((cw >> 11) & 3u);
+        m->at = g.n;
+        m->has = 1;
+        m->acc = m->na = m->len = m->taint = m->badrun = m->alpha = 0;
+        m->alen = m->aacc = m->ana = m->ataint = m->actrl = 0;
+        m->nlen = 0;
+        pocsag_memset(m->text, 0, MSG_MAX);
+        pocsag_memset(m->atext, 0, MSG_MAX);
+        pocsag_memset(s_ntext[slicer_index(m)], 0, MSG_MAX);
+        m->nFixed = m->nBad = 0;
+        return;
+    }
+
+    /* Mode standard */
+    unsigned n = (m->func == FUNC_NUMERIC) ? 4u : 7u;
+    if (!good || cw + 1u < 2u) {
         m->nBad++;
-        if(!m->has) return;
-        if(++m->badrun >= BAD_RUN){ closePage(m); return; }
+        if (!m->has) return;
+        if (++m->badrun >= BAD_RUN) { closePage(m); return; }
         unsigned left = m->na + 20u;
-        for(; left >= n; left -= n) addc(m, GAP);
+        for (; left >= n; left -= n) addc(m, GAP);
         m->na = (uint8_t)left;
         m->acc = 0;
         m->taint = left != 0u;
-        if(m->func == FUNC_NUMERIC){
+        if (m->func == FUNC_NUMERIC) {
             left = m->ana + 20u;
-            for(; left >= 7u; left -= 7u) adda(m, GAP);
+            for (; left >= 7u; left -= 7u) adda(m, GAP);
             m->ana = (uint8_t)left;
             m->aacc = 0;
             m->ataint = left != 0u;
         }
         return;
     }
-    if(good == 2u) m->nFixed++;
+    if (good == 2u) m->nFixed++;
     m->ok++;
     m->live = 1;
-    if(cw == IDLE){ closePage(m); return; }
-    if(cw >> 31){
-        if(!m->has) return;
+    if (cw == IDLE) { closePage(m); return; }
+    if (cw >> 31) {
+        if (!m->has) return;
         m->badrun = 0;
-        for(unsigned i = 30; i > 10u; i--){
+        for (unsigned i = 30; i > 10u; i--) {
             unsigned bit = (cw >> i) & 1u;
             m->acc |= (uint8_t)(bit << m->na);
-            if(++m->na == n){
+            if (++m->na == n) {
                 unsigned ch = m->acc;
-                if(n == 4u) ch = (uint8_t)NUMERIC[ch];
-                if(m->taint) addc(m, GAP);
-                else if(ch - 32u < 95u) addc(m, ch);
+                if (n == 4u) ch = (uint8_t)NUMERIC[ch];
+                if (m->taint) addc(m, GAP);
+                else if (ch - 32u < 95u) addc(m, ch);
                 m->taint = 0;
                 m->acc = m->na = 0;
             }
-            if(m->func == FUNC_NUMERIC){
+            if (m->func == FUNC_NUMERIC) {
                 m->aacc |= (uint8_t)(bit << m->ana);
-                if(++m->ana == 7u){
+                if (++m->ana == 7u) {
                     unsigned ch = m->aacc;
-                    if(m->ataint) adda(m, GAP);
-                    else if(ch - 32u < 95u) adda(m, ch);
-                    else if(m->actrl < 255u) m->actrl++;
+                    if (m->ataint) adda(m, GAP);
+                    else if (ch - 32u < 95u) adda(m, ch);
+                    else if (m->actrl < 255u) m->actrl++;
                     m->ataint = 0;
                     m->aacc = m->ana = 0;
                 }
@@ -1083,12 +1257,12 @@ static void codeword(sl_t *m, uint32_t cw){
 }
 
 __attribute__((noinline))
-static void seqBit(sl_t *m, uint32_t b){
+static void seqBit(sl_t *m, uint32_t b) {
     uint32_t sr = (m->sr << 1) | b;
     m->sr = sr;
-    if(m->word == HUNT){
+    if (m->word == HUNT) {
         unsigned e = ones(sr ^ SYNC);
-        if(e <= SYNC_ERR || e >= 32u - SYNC_ERR){
+        if (e <= SYNC_ERR || e >= 32u - SYNC_ERR) {
             m->inv = e > 16u ? 0xFFFFFFFFu : 0u;
             m->word = 0;
             m->nb = 0;
@@ -1096,11 +1270,11 @@ static void seqBit(sl_t *m, uint32_t b){
         }
         return;
     }
-    if(++m->nb < 32u) return;
+    if (++m->nb < 32u) return;
     m->nb = 0;
     uint32_t cw = sr ^ m->inv;
-    if(m->word == BATCH_WORDS){
-        if(ones(cw ^ SYNC) <= SYNC_ERR || (m->excuse && m->live)) m->word = 0;
+    if (m->word == BATCH_WORDS) {
+        if (ones(cw ^ SYNC) <= SYNC_ERR || (m->excuse && m->live)) m->word = 0;
         else { closePage(m); m->word = HUNT; }
         m->excuse = m->live = 0;
         return;
@@ -1108,40 +1282,29 @@ static void seqBit(sl_t *m, uint32_t b){
     codeword(m, cw);
     m->word++;
 }
-static void slice(sl_t *m, int32_t y){
+
+static void slice(sl_t *m, int32_t y) {
     int32_t a = y < 0 ? -y : y;
-    if(a > m->amp) m->amp += (a - m->amp) >> 2;
+    if (a > m->amp) m->amp += (a - m->amp) >> 2;
     else m->amp -= m->amp >> 10;
     int32_t t = (m->amp * m->num) >> 3;
     int32_t r = m->rprev;
-    if(y > t) r = 1;
-    else if(y < -t) r = -1;
+    if (y > t) r = 1;
+    else if (y < -t) r = -1;
     m->phase += m->step;
-    if((r > 0) != (m->rprev > 0)) m->phase += (32768 + (m->step >> 1) - m->phase) >> PLL_SHIFT;
+    if ((r > 0) != (m->rprev > 0))
+        m->phase += (32768 + (m->step >> 1) - m->phase) >> PLL_SHIFT;
     m->rprev = r;
-    if(m->phase >= 65536){
+    if (m->phase >= 65536) {
         m->phase -= 65536;
         seqBit(m, r <= 0);
     }
 }
 
 /* ============================================================
- * Affichage
+ * Affichage & LED
  * ============================================================ */
-static void printFreq(char *s, uint32_t f)
-{
-    sprintf(s, "%u.%05u", (unsigned)(f / 100000u), (unsigned)(f % 100000u));
-}
-
-/* MODIF : validation de la fréquence lue en flash */
-static bool pocsag_freq_valid(uint32_t f)
-{
-    return f >= 1400000u && f <= 116000000u;
-}
-
-/* LED : 1 s allumée / 5 s en scan, flash 250 ms / 1 s si non lu. */
-static void ledTick(void)
-{
+static void ledTick(void) {
     const uint32_t now = pocsag_ticks_ms();
     if ((int32_t)(now - g.ledNextMs) < 0) return;
 
@@ -1154,24 +1317,20 @@ static void ledTick(void)
         g.ledNextMs = now + (period - on);
     } else {
         g.led = 1;
-        if(g.hasUnread) BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
+        if (g.hasUnread) BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
         else BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
         g.ledNextMs = now + (g.hasUnread ? LED_ON_UNREAD_MS : LED_ON_SCAN_MS);
     }
 }
 
-extern void SETTINGS_FetchChannelName(char *s, const uint16_t channel);
-
-static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen)
-{
-    (void)listIdx;
-    if (idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
-    /* retrouve le n° de canal physique correspondant au cache */
+static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen) {
+    if (maxLen) dst[0] = '\0';
+    if (!g.mikeMode && idx >= g_chanCount) return;
     uint16_t n = 0;
     char buf[12];
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, pocsag_find_scanlist(POCSAG_LIST_NAME))) {
+        if (freq && pocsag_channel_in_list(ch, listIdx)) {
             if (n == idx) {
                 SETTINGS_FetchChannelName(buf, ch);
                 buf[10] = '\0';
@@ -1182,54 +1341,37 @@ static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size
             n++;
         }
     }
-    if (maxLen) dst[0] = '\0';
 }
 
-void RemoveTrailZeros(char *s)
-{
-    char *decimal = strchr(s, '.');
-    if (decimal == NULL) return;
-    char *end = s + strlen(s);
-    while (end > decimal + 1 && end[-1] == '0') *--end = '\0';
-    if (end > decimal && end[-1] == '.') *--end = '\0';
-}
-
-static void pocsag_channel_label_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen)
-{
-    if (idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
+static void pocsag_channel_label_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen) {
+    if (!g.mikeMode && idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
     if (g.showNames) {
         pocsag_channel_name_at(listIdx, idx, dst, maxLen);
     } else {
-        uint32_t freq = g_chanFreq[idx];
-        sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u),
-                (unsigned)(freq % 100000u));
+        uint32_t freq = g.mikeMode ? pocsag_channel_freq_at(listIdx, idx) : g_chanFreq[idx];
+        sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u), (unsigned)(freq % 100000u));
         RemoveTrailZeros(dst);
     }
 }
 
-/* Récupère le nom du canal (ou la fréquence) associé à une fréquence donnée. */
-static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t maxLen)
-{
+static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t maxLen) {
     int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
     if (listIdx >= 0) {
         for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
             uint32_t f = pocsag_channel_freq(ch);
-            if (f && pocsag_channel_in_list(ch, listIdx)) {
-                if (f == freq) {
-                    char buf[12];
-                    SETTINGS_FetchChannelName(buf, ch);
-                    buf[10] = '\0';
-                    if (buf[0] != '\0') {
-                        strncpy(dst, buf, maxLen - 1u);
-                        dst[maxLen - 1u] = '\0';
-                        return;
-                    }
-                    break;
+            if (f && pocsag_channel_in_list(ch, listIdx) && f == freq) {
+                char buf[12];
+                SETTINGS_FetchChannelName(buf, ch);
+                buf[10] = '\0';
+                if (buf[0] != '\0') {
+                    strncpy(dst, buf, maxLen - 1u);
+                    dst[maxLen - 1u] = '\0';
+                    return;
                 }
+                break;
             }
         }
     }
-    /* Fallback : fréquence */
     if (!pocsag_freq_valid(freq)) {
         if (maxLen) dst[0] = '\0';
         return;
@@ -1238,8 +1380,7 @@ static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t m
 }
 
 __attribute__((noinline))
-static void draw(void)
-{
+static void draw(void) {
     char s1[6]  __attribute__((aligned(4)));
     char s2[64] __attribute__((aligned(4)));
     unsigned lim = 0;
@@ -1250,23 +1391,33 @@ static void draw(void)
     pocsag_cur_load();
     const page_t *p = &g_cur_page;
 
-    /* ---- Barre de statut ---- */
+    /* ---- Barre de statut (en haut) ---- */
     if (g_hdr.count && !g.showScan) {
-        /* Fréquence et vitesse (512 ou 1200) affichées en négatif dans la barre de statut */
-        char freqStr[24];
-        char fBuf[16];
-        if (pocsag_freq_valid(p->freq))
-            printFreq(fBuf, p->freq);
-        else
-            strcpy(fBuf, "---.-----");
-        unsigned baud = PAGE_GET_BAUD(p) ? BAUD_512 : BAUD_1200;
-        snprintf(freqStr, sizeof(freqStr), "%s %u", fBuf, baud);
-        UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
+        if (g.mikeMode) {
+            char freqStr[16];
+            printFreq(freqStr, p->freq);
+            UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
+        } else {
+            char freqStr[24];
+            char fBuf[16];
+            if (pocsag_freq_valid(p->freq))
+                printFreq(fBuf, p->freq);
+            else
+                strcpy(fBuf, "---.-----");
+            unsigned baud = PAGE_GET_BAUD(p) ? BAUD_512 : BAUD_1200;
+            snprintf(freqStr, sizeof(freqStr), "%s %u", fBuf, baud);
+            UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
+        }
     } else if (!g.showScan) {
         char r[20];
         sprintf(r, "R%u/%u", g.lastRssi, (unsigned)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN);
         GUI_DisplaySmallest(r, 60, 0, true, true);
-    } 
+    }
+
+    if (g.mikeMode) {
+        UI_PrintStringSmallBold("M", 86, 0, 0xFF);
+    }
+
     if (g.refresh == 0 || !g.battOk) {
         bool yielded = pocsag_afc_yield_adc();
         uint16_t v, cur;
@@ -1282,16 +1433,19 @@ static void draw(void)
 
     /* ---- Corps : page courante ou mode scan ---- */
     if (!g.showScan && g_hdr.count) {
-        /* MODIF DEC-24 : nom du capcode prioritaire sur le RIC / le canal */
         char label[16];
-        const char *capName = pocsag_name_of(p->ric);
-        if (g.cw) {
-            snprintf(label, sizeof(label), "%lu", (unsigned long)p->ric);
-        } else if (capName != NULL) {
-            strncpy(label, capName, sizeof(label) - 1u);
-            label[sizeof(label) - 1u] = '\0';
-        } else {
+        if (g.mikeMode) {
             pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
+        } else {
+            const char *capName = pocsag_name_of(p->ric);
+            if (g.cw) {
+                snprintf(label, sizeof(label), "%lu", (unsigned long)p->ric);
+            } else if (capName != NULL) {
+                strncpy(label, capName, sizeof(label) - 1u);
+                label[sizeof(label) - 1u] = '\0';
+            } else {
+                pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
+            }
         }
         UI_PrintStringSmallBold(label, 0, 0, 0);
 
@@ -1304,28 +1458,18 @@ static void draw(void)
         const unsigned maxRows = g.cw ? 8u : ROWS;
         const unsigned y0      = g.cw ? 8u : 0u;
         unsigned rows = 0;
-        bool hasMoreAfter = false;
 
         for (unsigned i = 0; i < p->len; i += w, rows++) {
             unsigned n = p->len - i;
             unsigned r = rows - g.top;
             if (n > w) n = w;
 
-            unsigned rd = 0;
-            while (rd < n) {
-                uint16_t off = (uint16_t)((p->offset + i + rd) % POCSAG_POOL_SIZE);
-                unsigned chunk = n - rd;
-                if ((uint32_t)off + chunk > POCSAG_POOL_SIZE)
-                    chunk = (unsigned)(POCSAG_POOL_SIZE - off);
-                pocsag_pool_read(off, s2 + rd, chunk);
-                rd += chunk;
-            }
+            pocsag_pool_read((uint16_t)((p->offset + i) % POCSAG_POOL_SIZE), s2, n);
 
             for (unsigned j = 0; j < n; j++)
                 if ((uint8_t)s2[j] == GAP) s2[j] = '?';
 
-            /* Indique '>' à la fin de la dernière ligne visible s'il reste du texte après */
-            if (r == maxRows - 1u && (i + n < p->len)) {
+            if (!g.mikeMode && r == maxRows - 1u && (i + n < p->len)) {
                 if (n + 1u < sizeof(s2)) {
                     if (n >= w && n > 0u) s2[n - 1u] = '>';
                     else s2[n++] = '>';
@@ -1333,6 +1477,7 @@ static void draw(void)
             }
             s2[n] = '\0';
             if (r >= maxRows) continue;
+
             if (g.cw) {
                 GUI_DisplaySmallest(s2, 0, (uint8_t)(y0 + r * 6u), false, true);
             } else {
@@ -1340,29 +1485,23 @@ static void draw(void)
             }
         }
 
-        if (rows > (unsigned)g.top + maxRows) {
-            hasMoreAfter = true;
-        }
-        (void)hasMoreAfter;
-
         if (!g.cw && rows > ROWS)
             lim = rows - ROWS;
     } else if (g.showScan) {
-        /* Écran SCAN */
         sprintf(s2, "SCAN %uCH %s", g.nCh, g.filterOn ? "FIL" : "RAW");
         UI_PrintStringSmallBold(s2, 0, 0, 0xFF);
 
-        /* Noms des canaux ou fréquences sur 2 colonnes (x = 0 et 127) */
         int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
         if (listIdx >= 0) {
             static const uint8_t colX[2] = { 0u, 127u };
-            const uint16_t maxCells = 14u; /* 2 colonnes × 7 lignes */
+            const uint16_t maxCells = 14u;
             uint16_t startIdx = 0;
 
             if (g.nCh > maxCells) {
                 uint16_t curPos = 0;
                 for (uint16_t k = 0; k < g.nCh; k++) {
-                    if (g_chanFreq[k] == g.current_freq) {
+                    uint32_t fk = g.mikeMode ? pocsag_channel_freq_at(listIdx, k) : g_chanFreq[k];
+                    if (fk == g.current_freq) {
                         curPos = k;
                         break;
                     }
@@ -1380,7 +1519,7 @@ static void draw(void)
                 uint32_t fr = pocsag_channel_freq_at(listIdx, idx);
                 if (!fr) continue;
                 pocsag_channel_label_at(listIdx, idx, label, sizeof(label));
-                if (idx < 32u && (g.msgChMask & (1u << idx))) {
+                if (!g.mikeMode && idx < 32u && (g.msgChMask & (1u << idx))) {
                     size_t len = strlen(label);
                     if (len + 1u < sizeof(label)) {
                         label[len] = '>';
@@ -1389,7 +1528,7 @@ static void draw(void)
                 }
                 uint8_t col = (uint8_t)(cell / 7u);
                 uint8_t row = (uint8_t)(cell % 7u);
-                uint8_t y   = (uint8_t)(row);   /* ligne 0 réservée au bandeau SCAN */
+                uint8_t y   = row;
                 if (col == 0) {
                     UI_PrintStringSmallBold(label, colX[0], 0, y);
                 } else {
@@ -1399,7 +1538,6 @@ static void draw(void)
             }
         }
     } else {
-        /* g_hdr.count == 0 : pas de messages, on force l'écran SCAN */
         g.showScan = true;
         g.redraw |= REDRAW_ON;
     }
@@ -1407,16 +1545,19 @@ static void draw(void)
     g.lim = (uint8_t)lim;
 }
 
-static void handleKeys(void)
-{
+/* ============================================================
+ * Clavier & house-keeping
+ * ============================================================ */
+static void handleKeys(void) {
     const uint32_t now = pocsag_ticks_ms();
     uint8_t key = KEYBOARD_GetKey();
+    const uint8_t debounceMax = g.mikeMode ? 100u : KEY_DEBOUNCE_MAX_MS;
 
     if (key == KEY_INVALID) {
         if (g.keyDown) {
             if (!g.invalidAt) {
                 g.invalidAt = now ? now : 1u;
-            } else if ((uint32_t)(now - g.invalidAt) >= KEY_DEBOUNCE_MAX_MS) {
+            } else if ((uint32_t)(now - g.invalidAt) >= debounceMax) {
                 g.keyDown   = false;
                 g.repKey    = 0;
                 g.invalidAt = 0;
@@ -1451,7 +1592,6 @@ static void handleKeys(void)
 
     int d = (key == KEY_DOWN) - (key == KEY_UP);
 
-    /* ---- Touche EXIT ---- */
     if (key == KEY_EXIT) {
         if (!g.showScan) {
             g.showScan = true;
@@ -1464,7 +1604,6 @@ static void handleKeys(void)
         return;
     }
 
-    /* ---- Touche UP/DOWN ---- */
     if (d) {
         if (g.showScan) {
             if (g_hdr.count) {
@@ -1475,37 +1614,49 @@ static void handleKeys(void)
         } else {
             if (!g_hdr.count) return;
             g.hasUnread = false;
-            int nextTop = (int)g.top + d * 4;
-            if (nextTop < 0) nextTop = 0;
-            if (nextTop > (int)g.lim) nextTop = (int)g.lim;
-            if ((uint8_t)nextTop != g.top) {
-                g.top = (uint8_t)nextTop;
+            if (g.mikeMode) {
+                int nextTop = (int)g.top + d;
+                if (nextTop >= 0 && nextTop <= (int)g.lim) {
+                    g.top = (uint8_t)nextTop;
+                } else {
+                    int count = (int)g_hdr.count;
+                    int nc = ((int)g.cur + d) % count;
+                    if (nc < 0) nc += count;
+                    g.cur = (uint16_t)nc;
+                    g.top = 0;
+                    g_cur_valid = false;
+                }
             } else {
-                int count = (int)g_hdr.count;
-                int nc = ((int)g.cur + d) % count;
-                if (nc < 0) nc += count;
-                g.cur = (uint16_t)nc;
-                g.top = 0;
-                g_cur_valid = false;
+                int nextTop = (int)g.top + d * 4;
+                if (nextTop < 0) nextTop = 0;
+                if (nextTop > (int)g.lim) nextTop = (int)g.lim;
+                if ((uint8_t)nextTop != g.top) {
+                    g.top = (uint8_t)nextTop;
+                } else {
+                    int count = (int)g_hdr.count;
+                    int nc = ((int)g.cur + d) % count;
+                    if (nc < 0) nc += count;
+                    g.cur = (uint16_t)nc;
+                    g.top = 0;
+                    g_cur_valid = false;
+                }
             }
         }
         return;
     }
 
-    /* ---- Touche 2 : effacer les pages ---- */
     if (key == KEY_2) {
         g.cur = 0; g.nOk = 0; g.top = 0;
         g.nSync = 0; g.nHits = 0; g.nWords = 0;
         g.msgChMask = 0;
-        for (unsigned k = 0; k < NSL; k++) g_sl[k].ok = 0;
+        for (unsigned k = 0; k < NSL_DUAL; k++) g_sl[k].ok = 0;
         g.hasUnread = false;
-        pocsag_flash_wipe();   /* MODIF : n'efface plus 6 secteurs */
+        pocsag_flash_wipe();
         g.showScan = true;
         g.redraw |= REDRAW_ON;
         return;
     }
 
-    /* ---- Touche * ---- */
     if (key == KEY_STAR) {
         if (g.showScan) {
             g.showNames ^= 1u;
@@ -1518,7 +1669,6 @@ static void handleKeys(void)
         return;
     }
 
-    /* ---- Touche 1 : audio ---- */
     if (key == KEY_1) {
         g.audioOn ^= 1u;
         if (g.audioOn) {
@@ -1532,15 +1682,20 @@ static void handleKeys(void)
         return;
     }
 
-    /* ---- Touche 4 : filtrage des messages ---- */
     if (key == KEY_4) {
         g.filterOn ^= 1u;
         g.redraw |= REDRAW_ON;
         return;
     }
+
+    if (key == KEY_6) {
+        g.mikeMode = !g.mikeMode;
+        g.redraw |= REDRAW_ON;
+        return;
+    }
 }
 
-static void backlightTick(void){
+static void backlightTick(void) {
     BACKLIGHT_Update();
     if (gNextTimeslice_500ms) {
         gNextTimeslice_500ms = false;
@@ -1549,14 +1704,18 @@ static void backlightTick(void){
     }
 }
 
-/* houseSlow : LED + backlight, appelé toutes les ~20 ms */
-static void houseSlow(void){
+static void houseSlow(void) {
     ledTick();
     backlightTick();
 }
 
-/* house : rafraîchissement écran, appelé hors acquisition */
-static void house(void){
+static void houseLight(void) {
+    handleKeys();
+    ledTick();
+    backlightTick();
+}
+
+static void house(void) {
     handleKeys();
     ledTick();
     if (g_pocsagScanStop) return;
@@ -1571,8 +1730,11 @@ static void house(void){
     ST7565_BlitFullScreen();
 }
 
-/* Attente scrutable pendant POCSAG_SETTLE_MS (remplace SYSTEM_DelayMs). */
-static void pocsag_settle(void){
+static void pocsag_settle(void) {
+    if (g.mikeMode) {
+        SYSTEM_DelayMs(POCSAG_SETTLE_MS);
+        return;
+    }
     const uint32_t t0 = pocsag_ticks_ms();
     while ((uint32_t)(pocsag_ticks_ms() - t0) < POCSAG_SETTLE_MS) {
         handleKeys();
@@ -1581,25 +1743,23 @@ static void pocsag_settle(void){
 }
 
 /* ============================================================
- * Écoute d'un canal
+ * Écoute d'un canal & accord rapide
  * ============================================================ */
-
-static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
+static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
     sl_t *sl = g_sl;
     int32_t box4[4] = {0, 0, 0, 0}, sum4 = 0, dc = (int32_t)(BIAS_CODE << 4);
     unsigned bi = 0;
-    pocsag_memset(sl, 0, sizeof(g_sl));
+
+    const unsigned nSlicers = g.mikeMode ? NSL : NSL_DUAL;
     const uint16_t baudA = g.baud;
     const uint16_t baudB = (g.baud == BAUD_512) ? BAUD_1200 : BAUD_512;
-    for (unsigned k = 0; k < NSL_DUAL; k++) {
-        sl_t *m = &sl[k];
-        m->num = (uint8_t)(2u + (k % NSL));
-        m->word = HUNT;
-        const uint16_t b = (k < NSL) ? baudA : baudB;
-        m->step = (b == BAUD_512) ? STEP_512 : STEP_1200;
-        m->dup  = (b == BAUD_512) ? DUP_512  : DUP_1200;
+
+    for (unsigned k = 0; k < nSlicers; k++) {
+        uint16_t b = g.mikeMode ? baudA : ((k < NSL) ? baudA : baudB);
+        pocsag_reset_slicer_common(&sl[k], (uint8_t)(2u + (k % NSL)), b);
     }
     g.sl = sl;
+
     uint16_t good = 0, bad = 0, q = 0;
     uint8_t run = 0;
 
@@ -1609,18 +1769,14 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
     bool active = false;
     uint32_t next = pocsag_cycles_48mhz();
     uint16_t cnt = 0;
-    uint16_t keyCnt = 0;              /* scrutation clavier rapide */
+    uint16_t keyCnt = 0;
     uint16_t lockedBaud = 0;
 
     g.busyFor = 0;
 
     while (!g_pocsagScanStop) {
         while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {
-            /* Scrutation clavier dans l'attente active du prochain échantillon.
-             * Un handleKeys() complet est plus léger que pocsag_af_capture_sample(),
-             * donc le budget 48 MHz reste largement respecté. On limite la fréquence
-             * via un compteur local pour ne pas saturer le bus clavier. */
-            if (++keyCnt >= KEY_SCAN_EVERY) {
+            if (!g.mikeMode && ++keyCnt >= KEY_SCAN_EVERY) {
                 keyCnt = 0;
                 handleKeys();
                 if (g_pocsagScanStop) break;
@@ -1637,17 +1793,21 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
         box4[bi & 3u] = x;
         bi = (bi + 1u) & 3u;
 
-        const uint16_t refBaud = lockedBaud ? lockedBaud : BAUD_1200;
-        const unsigned refIdx = (refBaud == BAUD_512)
-            ? ((baudA == BAUD_512) ? 0u : NSL)
-            : ((baudA == BAUD_1200) ? 0u : NSL);
-        int32_t before = sl[refIdx].rprev;
+        unsigned refIdx = 0;
+        uint16_t refBaud = BAUD_1200;
+        if (!g.mikeMode) {
+            refBaud = lockedBaud ? lockedBaud : BAUD_1200;
+            refIdx = (refBaud == BAUD_512)
+                ? ((baudA == BAUD_512) ? 0u : NSL)
+                : ((baudA == BAUD_1200) ? 0u : NSL);
+        }
 
-        for (unsigned k = 0; k < NSL_DUAL; k++) slice(&sl[k], sum4);
+        int32_t before = sl[refIdx].rprev;
+        for (unsigned k = 0; k < nSlicers; k++) slice(&sl[k], sum4);
 
         if (run < 255u) run++;
         if (sl[refIdx].rprev != before) {
-            if (refBaud == BAUD_1200) {
+            if (g.mikeMode || refBaud == BAUD_1200) {
                 const unsigned m = run & 7u;
                 const unsigned err = (m <= 4u) ? m : (8u - m);
                 if (run >= 6u && run <= 44u && err <= 1u) good++;
@@ -1664,36 +1824,53 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
             run = 0;
         }
 
-        /* LED + backlight à ~20 ms (lent) */
-        if (++cnt >= HOUSE_EVERY) {
-            cnt = 0;
-            houseSlow();
-        }
-
-        /* draw() seulement si une touche a marqué g.redraw.
-         * On le fait hors de l'attente active pour ne pas perturber
-         * l'échantillonnage audio, mais l'utilisateur vient d'appuyer :
-         * une micro-coupure est acceptable. */
-        if (g.redraw) {
-            g.redraw = 0;
-            g.refresh = 0;
-            draw();
-            ST7565_BlitStatusLine();
-            ST7565_BlitFullScreen();
-        }
-
-        if (!lockedBaud) {
-            bool syncA = false, syncB = false;
-            for (unsigned k = 0; k < NSL; k++)
-                if (sl[k].word != HUNT) syncA = true;
-            for (unsigned k = NSL; k < NSL_DUAL; k++)
-                if (sl[k].word != HUNT) syncB = true;
-            if (syncA) lockedBaud = baudA;
-            else if (syncB) lockedBaud = baudB;
+        if (g.mikeMode) {
+            if (cnt < HOUSE_EVERY) {
+                cnt++;
+            } else {
+                cnt = 0;
+                if (!active) houseLight();
+                else ledTick();
+                if (g_pocsagScanStop) break;
+                house();
+                while ((int32_t)(pocsag_cycles_48mhz() - next) >= 0) {
+                    next += CYC_PER_SAMPLE;
+                    g.n++;
+                    for (unsigned k = 0; k < NSL; k++) {
+                        if (sl[k].word == BATCH_WORDS) sl[k].excuse = 1;
+                        sl[k].phase += sl[k].step;
+                        if (sl[k].phase >= 65536) {
+                            sl[k].phase -= 65536;
+                            seqBit(&sl[k], 0);
+                        }
+                    }
+                }
+            }
+        } else {
+            if (++cnt >= HOUSE_EVERY) {
+                cnt = 0;
+                houseSlow();
+            }
+            if (g.redraw) {
+                g.redraw = 0;
+                g.refresh = 0;
+                draw();
+                ST7565_BlitStatusLine();
+                ST7565_BlitFullScreen();
+            }
+            if (!lockedBaud) {
+                bool syncA = false, syncB = false;
+                for (unsigned k = 0; k < NSL; k++)
+                    if (sl[k].word != HUNT) syncA = true;
+                for (unsigned k = NSL; k < NSL_DUAL; k++)
+                    if (sl[k].word != HUNT) syncB = true;
+                if (syncA) lockedBaud = baudA;
+                else if (syncB) lockedBaud = baudB;
+            }
         }
 
         bool inBatch = false;
-        for (unsigned k = 0; k < NSL_DUAL; k++)
+        for (unsigned k = 0; k < nSlicers; k++)
             if (sl[k].word != HUNT) inBatch = true;
         if (inBatch) lastBatch = g.n;
 
@@ -1719,7 +1896,7 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
         if (elapsed >= MS_SAMPLES(POCSAG_MAX_RX_MS)) break;
     }
 
-    for (unsigned k = 0; k < NSL_DUAL; k++) {
+    for (unsigned k = 0; k < nSlicers; k++) {
         closePage(&sl[k]);
         g.nWords += sl[k].ok;
     }
@@ -1727,13 +1904,9 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud){
     return lockedBaud;
 }
 
-/* ============================================================
- * Accord rapide
- * ============================================================ */
 static uint16_t g_rx30;
 
-static void pocsag_tune(uint32_t f)
-{
+static void pocsag_tune(uint32_t f) {
     BK4819_SetFrequency(f);
     BK4819_PickRXFilterPathBasedOnFrequency(f);
     BK4819_WriteRegister(BK4819_REG_30, 0x200);
@@ -1743,8 +1916,7 @@ static void pocsag_tune(uint32_t f)
 /* ============================================================
  * APP_RunPocsagScan
  * ============================================================ */
-void APP_RunPocsagScan(void)
-{
+void APP_RunPocsagScan(void) {
     int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
     if (listIdx < 0) {
         UI_DisplayClear();
@@ -1756,7 +1928,6 @@ void APP_RunPocsagScan(void)
     }
 
     pocsag_hdr_load();
-    /* MODIF DEC-24 : charge les noms de capcodes */
     pocsag_names_load();
 
     bool truncated = false;
@@ -1809,32 +1980,33 @@ void APP_RunPocsagScan(void)
     g.keyDown = false;
     g.hasUnread = false;
     g.audioOn = false;
-    g.filterOn = true;   /* filtrage actif par défaut */
+    g.filterOn = true;
     g.led = 0;
     g.ledNextMs = pocsag_ticks_ms() + LED_ON_SCAN_MS;
-    g.showScan = true;   /* démarrer sur l'écran SCAN */
-    /* MODIF DEC-4.3 : vide l'anti-doublon au démarrage */
+    g.showScan = true;
     pocsag_memset(g_seen, 0, sizeof(g_seen));
 
     uint32_t tuned = first_freq;
-    pocsag_settle();   /* remplace SYSTEM_DelayMs(POCSAG_SETTLE_MS) */
+    pocsag_settle();
 
     for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g.nCh)) {
-        /* MODIF : recharge le cache seulement si la liste a pu changer */
-        uint16_t oldN = g.nCh;
         g.nCh = pocsag_load_channels(listIdx, NULL);
         if (!g.nCh) { i = 0; SYSTEM_DelayMs(50); continue; }
         if (i >= g.nCh) i = 0;
-        (void)oldN;
 
         uint32_t freq = pocsag_channel_freq_at(listIdx, i);
         if (!freq) continue;
+
+        if (g.mikeMode) {
+            uint8_t mod = pocsag_channel_mod_at(listIdx, i);
+            g.baud = (mod == MODULATION_AM) ? BAUD_512 : BAUD_1200;
+        }
 
         g.current_freq = freq;
         if (g.current_freq != tuned) {
             tuned = g.current_freq;
             pocsag_tune(tuned);
-            pocsag_settle();   /* remplace SYSTEM_DelayMs(POCSAG_SETTLE_MS) */
+            pocsag_settle();
         }
 
         const uint16_t rssi = pocsag_read_rssi();
@@ -1850,10 +2022,7 @@ void APP_RunPocsagScan(void)
         if (g.rssiFloorSet &&
             rssi <= (uint16_t)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN) {
             g.redraw |= REDRAW_ON;
-            /* houseSlow au lieu de houseLight : le clavier est déjà scruté
-             * à ~3.3 ms en listen(), mais ici on est hors listen().
-             * On garde handleKeys via house() pour rafraîchir l'écran. */
-            house();
+            if (!g.mikeMode) house();
             continue;
         }
 
@@ -1864,7 +2033,7 @@ void APP_RunPocsagScan(void)
         const uint16_t before = g.nOk;
         uint16_t detected = 0;
         listen(dwell, &detected);
-        if (detected) g.baud = detected;
+        if (!g.mikeMode && detected) g.baud = detected;
         if (g.nOk != before) {
             g.cur = 0; g.top = 0;
             g_cur_valid = false;
@@ -1882,7 +2051,6 @@ void APP_RunPocsagScan(void)
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_73, r73);
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_48, r48);
     BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
-    /* MODIF DEC-24 : flush des noms si modifiés (no-op sinon) */
     pocsag_names_flush();
     BACKLIGHT_TurnOn();
 }
