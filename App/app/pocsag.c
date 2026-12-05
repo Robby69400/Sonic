@@ -41,7 +41,6 @@ extern void SETTINGS_FetchChannelName(char *s, const uint16_t channel);
 #define FS             9600u
 #define CYC_PER_SAMPLE (48000000u / FS)
 
-#define KEY_SCAN_EVERY 32u
 #define HOUSE_EVERY    192u
 
 #define BUSY_MAX       19200u
@@ -156,7 +155,7 @@ static const char ALPHA[128] = {
 #define POCSAG_LOCK_RATIO   4u
 #define POCSAG_SYNC_WAIT_MS 1500u
 #define POCSAG_END_MS       300u
-#define POCSAG_MAX_RX_MS    6000u
+#define POCSAG_MAX_RX_MS    10000u /* full 254-character page at 512 baud */
 
 #define MS_SAMPLES(ms)  ((uint32_t)(ms) * (FS / 1000u))
 
@@ -308,6 +307,9 @@ struct {
     uint8_t  top, lim;
     uint16_t nOk;
     uint8_t  led;
+    bool     rxLocked;
+    bool     rxLed;
+    bool     inListen; /* defer UI work while sampling */
     uint16_t nSync;
     uint16_t busyFor;
     uint32_t n;
@@ -324,6 +326,7 @@ struct {
     bool     hasUnread;
     uint32_t ledNextMs;
     bool     audioOn;
+    bool     audioActive;
     bool     showScan;
     bool     filterOn;
     bool     mikeMode;    /* touche 6 : false = standard, true = Mike */
@@ -1324,8 +1327,34 @@ static void slice(sl_t *m, int32_t y) {
 /* ============================================================
  * Affichage & LED
  * ============================================================ */
+static void pocsag_audio_update(void) {
+    const bool active = g.audioOn && g.rxLocked;
+    if (g.audioActive == active) return;
+
+    g.audioActive = active;
+    if (active) GPIO_EnableAudioPath();
+    else GPIO_DisableAudioPath();
+}
+
 static void ledTick(void) {
     const uint32_t now = pocsag_ticks_ms();
+
+    if (g.rxLocked) {
+        if (!g.rxLed) {
+            g.led = 1;
+            g.rxLed = true;
+            BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
+            BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
+        }
+        return;
+    }
+    if (g.rxLed) {
+        g.rxLed = false;
+        g.led = 0;
+        g.ledNextMs = now;
+        BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
+        BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, false);
+    }
     if ((int32_t)(now - g.ledNextMs) < 0) return;
 
     if (g.led) {
@@ -1424,8 +1453,7 @@ static void draw(void) {
                 printFreq(fBuf, p->freq);
             else
                 strcpy(fBuf, "---.-----");
-            unsigned baud = PAGE_GET_BAUD(p) ? BAUD_512 : BAUD_1200;
-            snprintf(freqStr, sizeof(freqStr), "%s %u", fBuf, baud);
+            snprintf(freqStr, sizeof(freqStr), "%s", fBuf);
             UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
         }
     } else if (!g.showScan) {
@@ -1436,6 +1464,9 @@ static void draw(void) {
 
     if (g.mikeMode) {
         UI_PrintStringSmallBold("M", 96, 0, 0xFF);
+    }
+    if (g.audioOn) {
+        UI_PrintStringSmallBold("S", 84, 0, 0xFF);
     }
 
     if (g.refresh == 0 || !g.battOk) {
@@ -1508,7 +1539,7 @@ static void draw(void) {
         if (!g.cw && rows > ROWS)
             lim = rows - ROWS;
     } else if (g.showScan) {
-        sprintf(s2, "SCAN %uCH %s", g.nCh, g.filterOn ? "FIL" : "RAW");
+        sprintf(s2, "SCAN %uCH %s", g.nCh, g.filterOn ? "F" : "R");
         UI_PrintStringSmallBold(s2, 0, 0, 0xFF);
 
         int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
@@ -1569,6 +1600,8 @@ static void draw(void) {
  * Clavier & house-keeping
  * ============================================================ */
 static void handleKeys(void) {
+    if (g.rxLocked) return;
+
     const uint32_t now = pocsag_ticks_ms();
     uint8_t key = KEYBOARD_GetKey();
     const uint8_t debounceMax = g.mikeMode ? 100u : KEY_DEBOUNCE_MAX_MS;
@@ -1636,11 +1669,9 @@ static void handleKeys(void) {
             g.hasUnread = false;
             int stepTop = g.mikeMode ? d : (d * 4);
             int nextTop = (int)g.top + stepTop;
-            if (!g.mikeMode) {
-                if (nextTop < 0) nextTop = 0;
-                if (nextTop > (int)g.lim) nextTop = (int)g.lim;
-            }
-            if (nextTop >= 0 && nextTop <= (int)g.lim) {
+            if (nextTop < 0) nextTop = 0;
+            if (nextTop > (int)g.lim) nextTop = (int)g.lim;
+            if (nextTop != (int)g.top) {
                 g.top = (uint8_t)nextTop;
             } else {
                 int count = (int)g_hdr.count;
@@ -1680,13 +1711,8 @@ static void handleKeys(void) {
 
     if (key == KEY_1) {
         g.audioOn ^= 1u;
-        if (g.audioOn) {
-            GPIO_EnableAudioPath();
-            BK4819_SetAF(BK4819_AF_FM);
-        } else {
-            GPIO_DisableAudioPath();
-            BK4819_SetAF(BK4819_AF_MUTE);
-        }
+        BK4819_SetAF(g.audioOn ? BK4819_AF_FM : BK4819_AF_MUTE);
+        pocsag_audio_update();
         g.redraw |= REDRAW_ON;
         return;
     }
@@ -1719,14 +1745,14 @@ static void houseSlow(void) {
 }
 
 static void houseLight(void) {
-    handleKeys();
     ledTick();
     backlightTick();
 }
 
 static void house(void) {
-    handleKeys();
     ledTick();
+    if (g.inListen) return;
+    handleKeys();
     if (g_pocsagScanStop) return;
     if (g.redraw & REDRAW_FRAME) BACKLIGHT_TurnOn();
     backlightTick();
@@ -1778,18 +1804,16 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
     bool active = false;
     uint32_t next = pocsag_cycles_48mhz();
     uint16_t cnt = 0;
-    uint16_t keyCnt = 0;
     uint16_t lockedBaud = 0;
 
     g.busyFor = 0;
+    g.rxLocked = false;
+    g.inListen = true;
+    pocsag_audio_update();
 
     while (!g_pocsagScanStop) {
         while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {
-            if (!g.mikeMode && ++keyCnt >= KEY_SCAN_EVERY) {
-                keyCnt = 0;
-                handleKeys();
-                if (g_pocsagScanStop) break;
-            }
+            if (g_pocsagScanStop) break;
         }
         if (g_pocsagScanStop) break;
         next += CYC_PER_SAMPLE;
@@ -1860,13 +1884,6 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
                 cnt = 0;
                 houseSlow();
             }
-            if (g.redraw) {
-                g.redraw = 0;
-                g.refresh = 0;
-                draw();
-                ST7565_BlitStatusLine();
-                ST7565_BlitFullScreen();
-            }
             if (!lockedBaud) {
                 bool syncA = false, syncB = false;
                 for (unsigned k = 0; k < NSL; k++)
@@ -1888,11 +1905,16 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
             if (g.nSync != sync0 ||
                 (good >= POCSAG_LOCK_GOOD && bad * POCSAG_LOCK_RATIO <= good)) {
                 active = true;
+                g.rxLocked = true;
+                pocsag_audio_update();
                 g.nHits++;
                 lastBatch = g.n;
             } else if (elapsed >= MS_SAMPLES(dwell_ms)) {
                 g.lastGood = good; g.lastBad = bad; g.lastQ = q;
                 if (out_baud) *out_baud = 0;
+                g.rxLocked = false;
+                pocsag_audio_update();
+                g.inListen = false;
                 return 0;
             }
             continue;
@@ -1905,10 +1927,13 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
         if (elapsed >= MS_SAMPLES(POCSAG_MAX_RX_MS)) break;
     }
 
+    g.rxLocked = false;
+    pocsag_audio_update();
     for (unsigned k = 0; k < nSlicers; k++) {
         closePage(&sl[k]);
         g.nWords += sl[k].ok;
     }
+    g.inListen = false;
     if (out_baud) *out_baud = lockedBaud;
     return lockedBaud;
 }
@@ -1973,7 +1998,7 @@ void APP_RunPocsagScan(void) {
     g_rx30 = BK4819_ReadRegister(BK4819_REG_30);
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_2B, (uint16_t)((r2b | 0x0700u) & ~0x0007u));
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_73, (uint16_t)(r73 | 0x0010u));
-    BK4819_SetAF(BK4819_AF_FM);
+    BK4819_SetAF(BK4819_AF_MUTE);
     BACKLIGHT_TurnOn();
     g_cyc_base = APP_CYC_DIAGNOSTIC_START - pocsag_cycles_raw();
     g.redraw = REDRAW_ON;
@@ -1989,8 +2014,12 @@ void APP_RunPocsagScan(void) {
     g.keyDown = false;
     g.hasUnread = false;
     g.audioOn = false;
+    g.audioActive = false;
     g.filterOn = true;
     g.led = 0;
+    g.rxLocked = false;
+    g.rxLed = false;
+    g.inListen = false;
     g.ledNextMs = pocsag_ticks_ms() + LED_ON_SCAN_MS;
     g.showScan = true;
     pocsag_memset(g_seen, 0, sizeof(g_seen));
@@ -2031,7 +2060,7 @@ void APP_RunPocsagScan(void) {
         if (g.rssiFloorSet &&
             rssi <= (uint16_t)g.rssiFloor + POCSAG_RSSI_SKIP_MARGIN) {
             g.redraw |= REDRAW_ON;
-            if (!g.mikeMode) house();
+            house();
             continue;
         }
 
@@ -2053,13 +2082,15 @@ void APP_RunPocsagScan(void) {
         house();
     }
 
-    if (!g.audioOn) GPIO_DisableAudioPath();
-    BK4819_SetAF(g.audioOn ? BK4819_AF_FM : BK4819_AF_MUTE);
+    GPIO_DisableAudioPath();
+    g.audioActive = false;
+    BK4819_SetAF(BK4819_AF_MUTE);
     pocsag_af_capture_close();
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_2B, r2b);
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_73, r73);
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_48, r48);
     BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
+    BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, false);
     pocsag_names_flush();
     BACKLIGHT_TurnOn();
 }

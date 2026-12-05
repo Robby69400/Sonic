@@ -52,13 +52,15 @@ key * toggles name or frequencies display.
 
 ## Leds
 Slow blinking in SCAN
-Fast blinking when a message is received.
+Yellow LED (red + green) stays lit during reception while keyboard input and screen redraws are paused to protect decoding.
+Fast blinking afterward when a message is unread.
 
 ## Controls
 
 EXIT Exits the current mode
 
-:arrow_backward: :arrow_forward: Navigates between pages; holding the key scrolls with repeat; wraps at the end
+:arrow_backward: :arrow_forward: Scrolls through long message text, then navigates between pages at either end; holding the key repeats.
+1 toggles audio monitoring (shown as **S** on screen), which is audible only during an active reception.
 
 
 The RSSI skip threshold is automatic (calibrated floor + margin 6); no manual intervention is needed.
