@@ -224,8 +224,9 @@ typedef struct {
     uint16_t dup;
     uint8_t  live;
     uint16_t nlen;
-    char     text[MSG_MAX];
-    char     atext[MSG_MAX];
+    char     *text;
+    char     *atext;
+    char     *ntext;
 } sl_t;
 
 typedef struct {
@@ -263,18 +264,27 @@ typedef struct {
 } seen_t;
 
 /* ============================================================
- * État global
+ * État global & pool mutualisé des slicers
+ *
+ * Disposition de s_slPool[8][MSG_MAX] + s_buf[MSG_MAX] (9 × 254 o = 2 286 o
+ * au lieu de 15 × 254 o = 3 810 o) :
+ * - Mode standard (6 slicers) :
+ *     slicer k (0..5) : text = s_slPool[k], atext = s_slPool[6 + (k / NSL)]
+ * - Mode Mike (3 slicers) :
+ *     slicer 0 : text = s_slPool[0], atext = s_slPool[3], ntext = s_slPool[6]
+ *     slicer 1 : text = s_slPool[1], atext = s_slPool[4], ntext = s_slPool[7]
+ *     slicer 2 : text = s_slPool[2], atext = s_slPool[5], ntext = s_buf
+ *   (s_buf n'est utilisé que dans storeNewPage/closePage après copie de ntext)
  * ============================================================ */
 static sl_t          g_sl[NSL_DUAL];
-static char          s_ntext[NSL][MSG_MAX];
+static char          s_slPool[8][MSG_MAX];
+static char          s_buf[MSG_MAX];
 
 static pocsag_hdr_t  g_hdr;
 static bool          g_hdr_dirty;
 
 static page_t        g_cur_page;
 static bool          g_cur_valid;
-
-static char          s_buf[MSG_MAX];
 
 static seen_t        g_seen[SEEN_SLOTS];
 static pocsag_name_t g_names[POCSAG_NAMES];
@@ -347,11 +357,6 @@ static bool pocsag_freq_valid(uint32_t f) {
 }
 static uint16_t pocsag_read_rssi(void) {
     return (uint16_t)(BK4819_ReadRegister((BK4819_REGISTER_t)REG_67) & 0x01FFu);
-}
-
-static unsigned slicer_index(const sl_t *m) {
-    unsigned idx = (unsigned)(m - g_sl);
-    return (idx < NSL) ? idx : 0u;
 }
 
 static void printFreq(char *s, uint32_t f) {
@@ -781,16 +786,23 @@ static void adda(sl_t *m, unsigned ch) {
     if (m->alen < MSG_MAX) m->atext[m->alen++] = (char)ch;
 }
 static void addn(sl_t *m, unsigned ch) {
-    unsigned idx = slicer_index(m);
-    if (m->nlen < MSG_MAX) s_ntext[idx][m->nlen++] = (char)ch;
+    if (m->nlen < MSG_MAX) m->ntext[m->nlen++] = (char)ch;
 }
 
-static void pocsag_reset_slicer_common(sl_t *m, uint8_t num, uint16_t baud) {
+static void pocsag_reset_slicer_common(sl_t *m, uint8_t idx, uint8_t num, uint16_t baud) {
     pocsag_memset(m, 0, sizeof(*m));
     m->num  = num;
     m->word = HUNT;
     m->step = (baud == BAUD_512) ? STEP_512 : STEP_1200;
     m->dup  = (baud == BAUD_512) ? DUP_512  : DUP_1200;
+    m->text = s_slPool[idx];
+    if (g.mikeMode) {
+        m->atext = s_slPool[NSL + idx];
+        m->ntext = (idx < 2u) ? s_slPool[6u + idx] : s_buf;
+    } else {
+        m->atext = s_slPool[6u + (idx / NSL)];
+        m->ntext = NULL;
+    }
 }
 
 /* ============================================================
@@ -831,9 +843,9 @@ static int mikeScoreText(const char *text, unsigned len, bool isAlpha) {
 
 static void mikeSelectBestDecoding(sl_t *m) {
     if (m->func != FUNC_NUMERIC) return;
-    const char *nt = s_ntext[slicer_index(m)];
     if (m->alen == 0) {
         m->alpha = 0;
+        pocsag_memcpy(m->text, m->ntext, m->nlen);
         m->len = m->nlen;
         return;
     }
@@ -863,7 +875,7 @@ static void mikeSelectBestDecoding(sl_t *m) {
     if (alphaRun >= 2u) alphaWords++;
 
     int alphaScore = mikeScoreText(m->atext, m->alen, true);
-    int numericScore = mikeScoreText(nt, m->nlen, false);
+    int numericScore = mikeScoreText(m->ntext, m->nlen, false);
 
     bool alphaValid = (m->alen > m->nlen * 0.5);
     bool hasAlphaStructure = (alphaLetters >= 2 && alphaSpaces >= 1 && alphaWords >= 1);
@@ -871,7 +883,7 @@ static void mikeSelectBestDecoding(sl_t *m) {
 
     bool numericHasAlphaChars = false;
     for (unsigned i = 0; i < m->nlen && !numericHasAlphaChars; i++) {
-        char c = nt[i];
+        char c = m->ntext[i];
         if (c == 'U' || c == 'u' || c == '*') numericHasAlphaChars = true;
     }
 
@@ -885,7 +897,7 @@ static void mikeSelectBestDecoding(sl_t *m) {
         m->len = m->alen;
     } else {
         m->alpha = 0;
-        pocsag_memcpy(m->text, nt, m->nlen);
+        pocsag_memcpy(m->text, m->ntext, m->nlen);
         m->len = m->nlen;
     }
 }
@@ -957,7 +969,6 @@ static void storeNewPage(const sl_t *m, const uint8_t *t, unsigned n, uint8_t lo
     pocsag_hdr_flush();
 }
 
-/* Fusionne s_buf[0..out_len-1] avec l'ancien texte en flash par fenêtres de 32 octets */
 static void mergeWithFlash(uint16_t old_off, unsigned old_len, unsigned new_len, unsigned out_len) {
     char chunk[32];
     unsigned pos = 0;
@@ -1198,7 +1209,7 @@ static void codeword(sl_t *m, uint32_t cw) {
         m->nlen = 0;
         pocsag_memset(m->text, 0, MSG_MAX);
         pocsag_memset(m->atext, 0, MSG_MAX);
-        pocsag_memset(s_ntext[slicer_index(m)], 0, MSG_MAX);
+        pocsag_memset(m->ntext, 0, MSG_MAX);
         m->nFixed = m->nBad = 0;
         return;
     }
@@ -1754,7 +1765,7 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
 
     for (unsigned k = 0; k < nSlicers; k++) {
         uint16_t b = g.mikeMode ? baudA : ((k < NSL) ? baudA : baudB);
-        pocsag_reset_slicer_common(&sl[k], (uint8_t)(2u + (k % NSL)), b);
+        pocsag_reset_slicer_common(&sl[k], (uint8_t)k, (uint8_t)(2u + (k % NSL)), b);
     }
     g.sl = sl;
 
