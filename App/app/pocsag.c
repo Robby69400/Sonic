@@ -154,7 +154,7 @@ static const char ALPHA[128] = {
 #define POCSAG_LOCK_GOOD    24u
 #define POCSAG_LOCK_RATIO   4u
 #define POCSAG_SYNC_WAIT_MS 1500u
-#define POCSAG_END_MS       300u
+#define POCSAG_END_MS       600u
 #define POCSAG_MAX_RX_MS    10000u /* full 254-character page at 512 baud */
 
 #define MS_SAMPLES(ms)  ((uint32_t)(ms) * (FS / 1000u))
@@ -1330,7 +1330,6 @@ static void slice(sl_t *m, int32_t y) {
 static void pocsag_audio_update(void) {
     const bool active = g.audioOn && g.rxLocked;
     if (g.audioActive == active) return;
-
     g.audioActive = active;
     if (active) GPIO_EnableAudioPath();
     else GPIO_DisableAudioPath();
@@ -1711,7 +1710,6 @@ static void handleKeys(void) {
 
     if (key == KEY_1) {
         g.audioOn ^= 1u;
-        BK4819_SetAF(g.audioOn ? BK4819_AF_FM : BK4819_AF_MUTE);
         pocsag_audio_update();
         g.redraw |= REDRAW_ON;
         return;
@@ -1810,6 +1808,7 @@ static uint16_t listen(uint32_t dwell_ms, uint16_t *out_baud) {
     g.rxLocked = false;
     g.inListen = true;
     pocsag_audio_update();
+    
 
     while (!g_pocsagScanStop) {
         while ((int32_t)(pocsag_cycles_48mhz() - next) < 0) {
@@ -1998,7 +1997,7 @@ void APP_RunPocsagScan(void) {
     g_rx30 = BK4819_ReadRegister(BK4819_REG_30);
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_2B, (uint16_t)((r2b | 0x0700u) & ~0x0007u));
     BK4819_WriteRegister((BK4819_REGISTER_t)REG_73, (uint16_t)(r73 | 0x0010u));
-    BK4819_SetAF(BK4819_AF_MUTE);
+    BK4819_SetAF(BK4819_AF_FM);
     BACKLIGHT_TurnOn();
     g_cyc_base = APP_CYC_DIAGNOSTIC_START - pocsag_cycles_raw();
     g.redraw = REDRAW_ON;
