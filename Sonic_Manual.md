@@ -403,8 +403,9 @@ Enter frequencies and Names in the second section.
 
 Here is a very simplified explanation of the regions in Flash memory:
 
-Sonic 1K uses his slot, or the one set with option SetCfg for his parameters.\
-Sonic 4K uses a fixed region for his channels. If you install multiple Sonic 4K they will share the same region.
+**Sonic 1K** uses his slot, or the one set with option SetCfg for his parameters.\
+**Sonic 4K** uses a fixed region for his channels. If you install multiple Sonic 4K they will share the same region.
+**Sonic 10K** will conflict with other multiboot firmwares. **Use it only if really needed.**
 
 When first installing Sonic it is recommended to RESET ALL with PTT+SK2 at boot.
 

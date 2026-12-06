@@ -72,20 +72,10 @@
       "name": "SPOC",
       "inherits": "default",
       "cacheVariables": {
-        "ENABLE_1024": true,
         "ENABLE_USB": true,
         "ENABLE_UART": true,
         "ENABLE_POCSAG": true,
         "EDITION_STRING": "Pocsag"
-      }
-    },
-    {
-      "name": "FLEX",
-      "inherits": "default",
-      "cacheVariables": {
-        "ENABLE_1024": true,
-        "ENABLE_USB": true,
-        "EDITION_STRING": "Flex"
       }
     },
     {
@@ -125,10 +115,6 @@
     {
       "name": "SPOC",
       "configurePreset": "SPOC"
-    },
-    {
-      "name": "FLEX",
-      "configurePreset": "FLEX"
     },
     {
       "name": "S1K",

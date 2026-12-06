@@ -36,6 +36,10 @@
     #define ADRESS_CHANNELS             0x000000
     #define ADRESS_CHANNELS_NAMES       0x004000
     #define ADRESS_CHANNELS_ATTRIBUTES  0x008000
+#elif defined(ENABLE_POCSAG)
+    #define ADRESS_CHANNELS             0x000000
+    #define ADRESS_CHANNELS_NAMES       0x004000
+    #define ADRESS_CHANNELS_ATTRIBUTES  0x008000
 #endif
 
 enum {

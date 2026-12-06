@@ -45,7 +45,10 @@
     #define MR_CHANNELS_MAX 4096
 #elif defined(ENABLE_1024)
     #define MR_CHANNELS_MAX 1024
+#elif defined(ENABLE_POCSAG)
+    #define MR_CHANNELS_MAX 200
 #endif
+
 
 #define MR_CHANNELS_LIST 50
 #define MENU_ITEMS 69

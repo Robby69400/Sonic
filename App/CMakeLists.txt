@@ -131,16 +131,13 @@ enable_feature(ENABLE_CLOSE_CALL
 
 # ---- CUSTOM MODS ----
 
-# POCSAG / FLEX replace the large spectrum implementation at compile time.
+# POCSAG replace the large spectrum implementation at compile time.
 option(ENABLE_POCSAG "Build the POCSAG scan mode instead of the full spectrum scanner" OFF)
 
 enable_feature(ENABLE_SPECTRUM
     app/spectrum.c
     app/mem_stats.c
 )
-
-# POCSAG et FLEX définissent tous deux APP_RunSpectrum() dans app/spectrum.c :
-# ils ne peuvent pas être activés ensemble.
 
 if(ENABLE_POCSAG)
     if(NOT ENABLE_SPECTRUM)

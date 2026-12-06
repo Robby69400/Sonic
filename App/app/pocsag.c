@@ -31,7 +31,6 @@
 
 #include "app/pocsag.h"
 
-extern char gListName[MR_CHANNELS_LIST][10];
 extern void SETTINGS_FetchChannelName(char *s, const uint16_t channel);
 
 /* ============================================================
@@ -76,15 +75,15 @@ extern void SETTINGS_FetchChannelName(char *s, const uint16_t channel);
 #define AUTO_MIN_ALPHA   6u
 #define AUTO_MIN_LETTERS 4u
 #define AUTO_MARGIN      9
-#define MSG_MAX     254u
+#define MSG_MAX     220u
 #define GAP         0x7Fu
 #define BAD_RUN     10u
 
 #define POCSAG_MIN_MSG_LEN  10u
 
 /* Anti-doublon (mode standard) */
-#define SEEN_SLOTS   16u
-#define REPEAT_S     600u
+#define SEEN_SLOTS   8u
+#define REPEAT_S     30u
 
 /* Noms de capcodes (mode standard) */
 #define POCSAG_NAMES    16u
@@ -639,38 +638,18 @@ static uint32_t pocsag_channel_freq(uint16_t ch) {
     return freq;
 }
 
-static bool pocsag_name_match(const char *n, const char *name) {
-    uint8_t k = 0;
-    while (name[k] != '\0') {
-        if (k >= 10) return false;
-        if (n[k] != name[k]) return false;
-        k++;
-    }
-    for (uint8_t j = k; j < 10; j++) {
-        char c = n[j];
-        if (c != ' ' && c != '\0' && (uint8_t)c != 0xFF) return false;
-    }
-    return true;
-}
-
-static int8_t pocsag_find_scanlist(const char *name) {
-    for (uint8_t i = 0; i < MR_CHANNELS_LIST; i++)
-        if (pocsag_name_match(gListName[i], name)) return (int8_t)i;
-    return -1;
-}
-
-static bool pocsag_channel_in_list(uint16_t ch, int8_t listIdx) {
+static bool pocsag_channel_in_list(uint16_t ch) {
     ChannelAttributes_t att;
     MR_LoadChannelAttributesFromFlash(ch, &att);
-    return (int8_t)(att.scanlist - 1) == listIdx;
+    return (int8_t)(att.scanlist) == 1u;
 }
 
-static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated) {
+static uint16_t pocsag_load_channels(bool *truncated) {
     g_chanCount = 0;
     if (truncated) *truncated = false;
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
+        if (freq && pocsag_channel_in_list(ch)) {
             if (g_chanCount >= POCSAG_MAX_CHANNELS) {
                 if (truncated) *truncated = true;
                 break;
@@ -681,19 +660,18 @@ static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated) {
     return g_chanCount;
 }
 
-static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx) {
+static uint32_t pocsag_channel_freq_at(uint16_t idx) {
     if (g.mikeMode) {
         uint16_t n = 0;
         for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
             uint32_t freq = pocsag_channel_freq(ch);
-            if (freq && pocsag_channel_in_list(ch, listIdx)) {
+            if (freq && pocsag_channel_in_list(ch)) {
                 if (n == idx) return freq;
                 n++;
             }
         }
         return 0;
     }
-    (void)listIdx;
     return (idx < g_chanCount) ? g_chanFreq[idx] : 0u;
 }
 
@@ -731,11 +709,11 @@ static uint8_t LookupChannelModulation(uint16_t ch) {
     return (uint8_t)(data[3] >> 4);
 }
 
-static uint8_t pocsag_channel_mod_at(int8_t listIdx, uint16_t idx) {
+static uint8_t pocsag_channel_mod_at(uint16_t idx) {
     uint16_t n = 0;
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
+        if (freq && pocsag_channel_in_list(ch)) {
             if (n == idx) return LookupChannelModulation(ch);
             n++;
         }
@@ -1061,15 +1039,13 @@ static void closePage(sl_t *m) {
     g.redraw |= REDRAW_FRAME;
 
     if (!g.mikeMode) {
-        int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-        if (listIdx >= 0) {
             for (uint16_t k = 0; k < g.nCh && k < 32u; k++) {
-                if (pocsag_channel_freq_at(listIdx, k) == g.current_freq) {
+                if (pocsag_channel_freq_at(k) == g.current_freq) {
                     g.msgChMask |= (1u << k);
                     break;
                 }
             }
-        }
+        
     }
 
     unsigned maxMergeScan = g.mikeMode ? 2u : 8u;
@@ -1371,14 +1347,14 @@ static void ledTick(void) {
     }
 }
 
-static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen) {
+static void pocsag_channel_name_at(uint16_t idx, char *dst, size_t maxLen) {
     if (maxLen) dst[0] = '\0';
     if (!g.mikeMode && idx >= g_chanCount) return;
     uint16_t n = 0;
     char buf[12];
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
-        if (freq && pocsag_channel_in_list(ch, listIdx)) {
+        if (freq && pocsag_channel_in_list(ch)) {
             if (n == idx) {
                 SETTINGS_FetchChannelName(buf, ch);
                 buf[10] = '\0';
@@ -1391,23 +1367,22 @@ static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size
     }
 }
 
-static void pocsag_channel_label_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen) {
+static void pocsag_channel_label_at(uint16_t idx, char *dst, size_t maxLen) {
     if (!g.mikeMode && idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
     if (g.showNames) {
-        pocsag_channel_name_at(listIdx, idx, dst, maxLen);
+        pocsag_channel_name_at(idx, dst, maxLen);
     } else {
-        uint32_t freq = g.mikeMode ? pocsag_channel_freq_at(listIdx, idx) : g_chanFreq[idx];
+        uint32_t freq = g.mikeMode ? pocsag_channel_freq_at(idx) : g_chanFreq[idx];
         sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u), (unsigned)(freq % 100000u));
         RemoveTrailZeros(dst);
     }
 }
 
 static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t maxLen) {
-    int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-    if (listIdx >= 0) {
+    
         for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
             uint32_t f = pocsag_channel_freq(ch);
-            if (f && pocsag_channel_in_list(ch, listIdx) && f == freq) {
+            if (f && pocsag_channel_in_list(ch) && f == freq) {
                 char buf[12];
                 SETTINGS_FetchChannelName(buf, ch);
                 buf[10] = '\0';
@@ -1419,7 +1394,7 @@ static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t m
                 break;
             }
         }
-    }
+    
     if (!pocsag_freq_valid(freq)) {
         if (maxLen) dst[0] = '\0';
         return;
@@ -1540,9 +1515,7 @@ static void draw(void) {
     } else if (g.showScan) {
         sprintf(s2, "SCAN %uCH %s", g.nCh, g.filterOn ? "F" : "R");
         UI_PrintStringSmallBold(s2, 0, 0, 0xFF);
-
-        int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-        if (listIdx >= 0) {
+        
             static const uint8_t colX[2] = { 0u, 127u };
             const uint16_t maxCells = 14u;
             uint16_t startIdx = 0;
@@ -1550,7 +1523,7 @@ static void draw(void) {
             if (g.nCh > maxCells) {
                 uint16_t curPos = 0;
                 for (uint16_t k = 0; k < g.nCh; k++) {
-                    uint32_t fk = g.mikeMode ? pocsag_channel_freq_at(listIdx, k) : g_chanFreq[k];
+                    uint32_t fk = g.mikeMode ? pocsag_channel_freq_at(k) : g_chanFreq[k];
                     if (fk == g.current_freq) {
                         curPos = k;
                         break;
@@ -1566,9 +1539,9 @@ static void draw(void) {
             char label[12];
             uint16_t idx = startIdx;
             for (uint16_t cell = 0; cell < maxCells && idx < g.nCh; idx++) {
-                uint32_t fr = pocsag_channel_freq_at(listIdx, idx);
+                uint32_t fr = pocsag_channel_freq_at(idx);
                 if (!fr) continue;
-                pocsag_channel_label_at(listIdx, idx, label, sizeof(label));
+                pocsag_channel_label_at(idx, label, sizeof(label));
                 if (!g.mikeMode && idx < 32u && (g.msgChMask & (1u << idx))) {
                     size_t len = strlen(label);
                     if (len + 1u < sizeof(label)) {
@@ -1586,7 +1559,7 @@ static void draw(void) {
                 }
                 cell++;
             }
-        }
+        
     } else {
         g.showScan = true;
         g.redraw |= REDRAW_ON;
@@ -1950,21 +1923,11 @@ static void pocsag_tune(uint32_t f) {
  * APP_RunPocsagScan
  * ============================================================ */
 void APP_RunPocsagScan(void) {
-    int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-    if (listIdx < 0) {
-        UI_DisplayClear();
-        UI_PrintStringSmallBold("NO " POCSAG_LIST_NAME " LIST", 0, 0, 2);
-        ST7565_BlitFullScreen();
-        SYSTEM_DelayMs(1500);
-        g_pocsagScanStop = true;
-        return;
-    }
-
     pocsag_hdr_load();
     pocsag_names_load();
 
     bool truncated = false;
-    g.nCh = pocsag_load_channels(listIdx, &truncated);
+    g.nCh = pocsag_load_channels(&truncated);
     if (truncated) {
         UI_DisplayClear();
         UI_PrintStringSmallBold("MAX 30 LOADED", 0, 0, 2);
@@ -1988,7 +1951,7 @@ void APP_RunPocsagScan(void) {
     GPIO_DisableAudioPath();
     pocsag_af_capture_open();
 
-    uint32_t first_freq = pocsag_channel_freq_at(listIdx, 0);
+    uint32_t first_freq = pocsag_channel_freq_at(0);
     BK4819_ToggleGpioOut(BK4819_GPIO0_PIN28_RX_ENABLE, true);
     BK4819_SetFrequency(first_freq);
     BK4819_PickRXFilterPathBasedOnFrequency(first_freq);
@@ -2027,15 +1990,15 @@ void APP_RunPocsagScan(void) {
     pocsag_settle();
 
     for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g.nCh)) {
-        g.nCh = pocsag_load_channels(listIdx, NULL);
+        g.nCh = pocsag_load_channels(NULL);
         if (!g.nCh) { i = 0; SYSTEM_DelayMs(50); continue; }
         if (i >= g.nCh) i = 0;
 
-        uint32_t freq = pocsag_channel_freq_at(listIdx, i);
+        uint32_t freq = pocsag_channel_freq_at(i);
         if (!freq) continue;
 
         if (g.mikeMode) {
-            uint8_t mod = pocsag_channel_mod_at(listIdx, i);
+            uint8_t mod = pocsag_channel_mod_at(i);
             g.baud = (mod == MODULATION_AM) ? BAUD_512 : BAUD_1200;
         }
 
