@@ -112,7 +112,7 @@ static const char ALPHA[128] = {
 #define POCSAG_FLASH_BASE        0x012000u
 #define POCSAG_FLASH_END         0x018000u
 
-#define MAX_MSGS                 200u
+#define MAX_MSGS                 500u
 
 #define POCSAG_META_FLASH_ADDR   (POCSAG_FLASH_BASE)
 #define POCSAG_META_SIZE         16u
@@ -1303,8 +1303,11 @@ static void draw(void)
         }
         UI_PrintStringSmallBold(label, 0, 0, 0);
 
+        /* Fx : fonction utilisée */
+        char fx[4];
+        snprintf(fx, sizeof(fx), "F%u", PAGE_GET_FUNC(p));
         unsigned capsEnd = CAPS_END;
-        char *o = s2 + sprintf(s2, "%u/%u", g.cur + 1u, g_hdr.count);
+        char *o = s2 + sprintf(s2, "%u/%u %s", g.cur + 1u, g_hdr.count, fx);
         capsEnd -= 4u * (unsigned)(o - s2);
         GUI_DisplaySmallestInverse(s2, (uint8_t)capsEnd, 0, false, true, CAPS_END);
 
