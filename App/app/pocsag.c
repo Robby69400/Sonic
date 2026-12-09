@@ -1,6 +1,13 @@
-/* pocsag.c — scan POCSAG résident (scanlist « POCSAG »), décodage 1200/512 bauds
- * + second mode décodage Mike (touche 6, indicateur "M" en haut).
- * Baud sélectionnable manuellement par la touche 9 (indicateur "B" en 512).
+/* pocsag.c — scan POCSAG résident, décodage 1200/512 bauds + mode Mike (alpha).
+ *
+ * MODIFIÉ : au démarrage, les 3 scanlists sont testées :
+ *   - POC_512   : 512 bauds,  décodage standard
+ *   - POC_1200  : 1200 bauds, décodage standard
+ *   - POC_ALPHA : 1200 bauds, décodage Mike (alpha)
+ * Une liste est retenue si elle existe ET contient au moins un canal valide.
+ * Le scan parcourt ensuite tous les canaux des listes retenues, dans l'ordre
+ * 512 → 1200 → ALPHA, en appliquant à chaque canal le baud/mode de sa liste.
+ * Les touches 6 et 9 ainsi que les indicateurs "M" et "B" sont supprimés.
  */
 
 #ifdef ENABLE_POCSAG
@@ -139,10 +146,14 @@ static const char ALPHA[128] = {
 #define LED_PERIOD_UNREAD_MS   300u
 
 /* ============================================================
- * Paramètres du scan
+ * Paramètres du scan — 3 scanlists reconnues
  * ============================================================ */
-#define POCSAG_LIST_NAME    "POCSAG"
-#define POCSAG_MAX_CHANNELS 30u
+#define POCSAG_LIST_POC_512     "POC_512"
+#define POCSAG_LIST_POC_1200    "POC_1200"
+#define POCSAG_LIST_POC_ALPHA   "POC_ALPHA"
+
+#define POCSAG_MAX_LISTS      3u
+#define POCSAG_MAX_CHANNELS  30u
 
 #define POCSAG_SETTLE_MS       12u
 #define POCSAG_DWELL_MIN_MS     40u
@@ -260,13 +271,22 @@ typedef struct {
     uint32_t at;
 } seen_t;
 
+/* Description d'une scanlist active */
+typedef struct {
+    int8_t   idx;         /* index scanlist dans gListName */
+    uint16_t baud;        /* BAUD_512 ou BAUD_1200 */
+    bool     mikeMode;    /* true = décodage alpha (mode Mike) */
+    char     shortTag[6]; /* "512", "1200", "ALPHA" */
+} pocsag_list_t;
+
+/* Vue linéaire d'un canal de scan : (liste, idx-dans-liste) */
+typedef struct {
+    uint8_t  list;
+    uint16_t idx;
+} pocsag_cell_t;
+
 /* ============================================================
- * État global & pool mutualisé des slicers
- *
- * s_slPool[NSL*2][MSG_MAX] :
- *   text[k]  = s_slPool[k]          (k = 0..NSL-1)
- *   atext[k] = s_slPool[NSL + k]    (k = 0..NSL-1)
- * s_buf[MSG_MAX] : utilisé par storeNewPage / mergeWithFlash.
+ * État global
  * ============================================================ */
 static sl_t          g_sl[NSL];
 static char          s_slPool[NSL * 2][MSG_MAX];
@@ -285,6 +305,10 @@ static uint32_t      g_capFilter;
 
 static uint32_t      g_chanFreq[POCSAG_MAX_CHANNELS];
 static uint16_t      g_chanCount;
+
+/* Vue linéaire précalculée des canaux à scanner */
+static pocsag_cell_t g_cells[POCSAG_MAX_CHANNELS];
+static uint16_t      g_nCells;
 
 struct {
     uint8_t  prevKey, redraw;
@@ -323,12 +347,18 @@ struct {
     bool     showScan;
     bool     filterOn;
     bool     mikeMode;
+    int8_t   activeListIdx;   /* liste du canal courant */
     sl_t     *sl;
     uint32_t msgChMask;
 } g = {
     .cw = 0, .showNames = 1, .baud = BAUD_1200,
-    .showScan = true, .filterOn = true, .mikeMode = false
+    .showScan = true, .filterOn = true, .mikeMode = false,
+    .activeListIdx = -1
 };
+
+/* Listes actives */
+static pocsag_list_t g_lists[POCSAG_MAX_LISTS];
+static uint8_t       g_nLists;
 
 volatile bool g_pocsagScanStop = false;
 
@@ -658,36 +688,83 @@ static bool pocsag_channel_in_list(uint16_t ch, int8_t listIdx) {
     return (int8_t)(att.scanlist - 1) == listIdx;
 }
 
-static uint16_t pocsag_load_channels(int8_t listIdx, bool *truncated) {
-    g_chanCount = 0;
-    if (truncated) *truncated = false;
+/* Nombre de canaux d'une liste */
+static uint16_t pocsag_list_count(int8_t listIdx) {
+    uint16_t n = 0;
+    for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
+        uint32_t freq = pocsag_channel_freq(ch);
+        if (freq && pocsag_channel_in_list(ch, listIdx)) n++;
+    }
+    return n;
+}
+
+/* Fréquence du canal d'indice `idx` dans la liste `listIdx` */
+static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx) {
+    uint16_t n = 0;
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
         uint32_t freq = pocsag_channel_freq(ch);
         if (freq && pocsag_channel_in_list(ch, listIdx)) {
-            if (g_chanCount >= POCSAG_MAX_CHANNELS) {
-                if (truncated) *truncated = true;
-                break;
-            }
-            g_chanFreq[g_chanCount++] = freq;
+            if (n == idx) return freq;
+            n++;
         }
     }
-    return g_chanCount;
+    return 0u;
 }
 
-static uint32_t pocsag_channel_freq_at(int8_t listIdx, uint16_t idx) {
-    if (g.mikeMode) {
-        uint16_t n = 0;
-        for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
-            uint32_t freq = pocsag_channel_freq(ch);
-            if (freq && pocsag_channel_in_list(ch, listIdx)) {
-                if (n == idx) return freq;
-                n++;
-            }
-        }
-        return 0;
+/* ============================================================
+ * Chargement des listes actives
+ * ============================================================ */
+static uint8_t pocsag_load_lists(void)
+{
+    static const struct {
+        const char *name;
+        uint16_t    baud;
+        bool        mike;
+        const char *tag;
+    } defs[POCSAG_MAX_LISTS] = {
+        { POCSAG_LIST_POC_512,   BAUD_512,  false, ""   },
+        { POCSAG_LIST_POC_1200,  BAUD_1200, false, ""  },
+        { POCSAG_LIST_POC_ALPHA, BAUD_1200, true,  "" },
+    };
+
+    g_nLists = 0;
+    for (unsigned i = 0; i < POCSAG_MAX_LISTS; i++) {
+        int8_t idx = pocsag_find_scanlist(defs[i].name);
+        if (idx < 0) continue;
+        if (pocsag_list_count(idx) == 0u) continue;
+
+        pocsag_list_t *L = &g_lists[g_nLists++];
+        L->idx      = idx;
+        L->baud     = defs[i].baud;
+        L->mikeMode = defs[i].mike;
+        strncpy(L->shortTag, defs[i].tag, sizeof(L->shortTag) - 1u);
+        L->shortTag[sizeof(L->shortTag) - 1u] = '\0';
     }
-    (void)listIdx;
-    return (idx < g_chanCount) ? g_chanFreq[idx] : 0u;
+    return g_nLists;
+}
+
+/* Construit g_cells[] = vue linéaire des canaux des listes actives,
+ * dans l'ordre des listes (512 → 1200 → ALPHA). Plafonne à POCSAG_MAX_CHANNELS. */
+static void pocsag_build_cells(void)
+{
+    g_nCells = 0;
+    for (uint8_t li = 0; li < g_nLists; li++) {
+        uint16_t cnt = pocsag_list_count(g_lists[li].idx);
+        for (uint16_t k = 0; k < cnt && g_nCells < POCSAG_MAX_CHANNELS; k++) {
+            g_cells[g_nCells].list = li;
+            g_cells[g_nCells].idx  = k;
+            g_nCells++;
+        }
+    }
+}
+
+/* Applique le baud/mode d'une liste à l'état global */
+static void pocsag_apply_list(uint8_t li)
+{
+    if (li >= g_nLists) return;
+    g.baud          = g_lists[li].baud;
+    g.mikeMode      = g_lists[li].mikeMode;
+    g.activeListIdx = g_lists[li].idx;
 }
 
 /* ============================================================
@@ -837,7 +914,6 @@ static void closePage(sl_t *m) {
     m->has = 0;
 
     if (g.mikeMode) {
-        /* Mike : texte = atext uniquement (décodage alpha via ALPHA[]) */
         pocsag_memcpy(m->text, m->atext, m->alen);
         m->len   = m->alen;
         m->alpha = 1;
@@ -897,14 +973,15 @@ static void closePage(sl_t *m) {
 
     g.redraw |= REDRAW_FRAME;
 
+    /* Index linéaire du canal courant (pour msgChMask) */
     if (!g.mikeMode) {
-        int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-        if (listIdx >= 0) {
-            for (uint16_t k = 0; k < g.nCh && k < 32u; k++) {
-                if (pocsag_channel_freq_at(listIdx, k) == g.current_freq) {
-                    g.msgChMask |= (1u << k);
-                    break;
-                }
+        for (uint16_t k = 0; k < g_nCells && k < 32u; k++) {
+            uint8_t  li  = g_cells[k].list;
+            uint16_t cid = g_cells[k].idx;
+            if (li < g_nLists &&
+                pocsag_channel_freq_at(g_lists[li].idx, cid) == g.current_freq) {
+                g.msgChMask |= (1u << k);
+                break;
             }
         }
     }
@@ -971,8 +1048,7 @@ static void codeword(sl_t *m, uint32_t cw) {
     unsigned good = fix(&cw);
 
     if (g.mikeMode) {
-        /* Mike : alpha uniquement, via ALPHA[]. */
-        bool decodeAlpha = true;   /* on décode toujours l'alpha */
+        bool decodeAlpha = true;
 
         if (!good || cw + 1u < 2u) {
             if (!m->has) return;
@@ -1177,7 +1253,6 @@ static void ledTick(void) {
 
 static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen) {
     if (maxLen) dst[0] = '\0';
-    if (!g.mikeMode && idx >= g_chanCount) return;
     uint16_t n = 0;
     char buf[12];
     for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
@@ -1196,18 +1271,18 @@ static void pocsag_channel_name_at(int8_t listIdx, uint16_t idx, char *dst, size
 }
 
 static void pocsag_channel_label_at(int8_t listIdx, uint16_t idx, char *dst, size_t maxLen) {
-    if (!g.mikeMode && idx >= g_chanCount) { if (maxLen) dst[0] = '\0'; return; }
+    uint32_t freq = pocsag_channel_freq_at(listIdx, idx);
+    if (!freq) { if (maxLen) dst[0] = '\0'; return; }
     if (g.showNames) {
         pocsag_channel_name_at(listIdx, idx, dst, maxLen);
     } else {
-        uint32_t freq = g.mikeMode ? pocsag_channel_freq_at(listIdx, idx) : g_chanFreq[idx];
         sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u), (unsigned)(freq % 100000u));
         RemoveTrailZeros(dst);
     }
 }
 
 static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t maxLen) {
-    int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
+    int8_t listIdx = g.activeListIdx;
     if (listIdx >= 0) {
         for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
             uint32_t f = pocsag_channel_freq(ch);
@@ -1246,30 +1321,19 @@ static void draw(void)
 
     /* ---- Barre de statut (en haut) ---- */
     if (g_hdr.count && !g.showScan) {
-        if (g.mikeMode) {
-            char freqStr[16];
-            printFreq(freqStr, p->freq);
-            UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
-        } else {
-            char freqStr[24];
-            char fBuf[16];
-            if (pocsag_freq_valid(p->freq))
-                printFreq(fBuf, p->freq);
-            else
-                strcpy(fBuf, "---.-----");
-            snprintf(freqStr, sizeof(freqStr), "%s", fBuf);
-            UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
-        }
+        char freqStr[24];
+        char fBuf[16];
+        if (pocsag_freq_valid(p->freq))
+            printFreq(fBuf, p->freq);
+        else
+            strcpy(fBuf, "---.-----");
+        snprintf(freqStr, sizeof(freqStr), "%s", fBuf);
+        UI_PrintStringSmallBold(freqStr, 0, 0, 0xFF);
     }
 
-    if (g.mikeMode) {
-        UI_PrintStringSmallBold("M", 90, 0, 0xFF);
-    }
+    /* Indicateur audio (S) conservé — les indicateurs M et B sont supprimés */
     if (g.audioOn) {
         UI_PrintStringSmallBold("S", 80, 0, 0xFF);
-    }
-    if (g.baud == BAUD_512) {
-        UI_PrintStringSmallBold("B", 70, 0, 0xFF);
     }
 
     if (g.refresh == 0 || !g.battOk) {
@@ -1303,7 +1367,6 @@ static void draw(void)
         }
         UI_PrintStringSmallBold(label, 0, 0, 0);
 
-        /* Fx : fonction utilisée */
         char fx[4];
         snprintf(fx, sizeof(fx), "F%u", PAGE_GET_FUNC(p));
         unsigned capsEnd = CAPS_END;
@@ -1345,54 +1408,59 @@ static void draw(void)
         if (!g.cw && rows > ROWS)
             lim = rows - ROWS;
     } else if (g.showScan) {
-        sprintf(s2, "%uCH %s", g.nCh, g.filterOn ? "F" : "R");
+        sprintf(s2, "%uCH %s", g_nCells, g.filterOn ? "F" : "R");
         UI_PrintStringSmallBold(s2, 0, 0, 0xFF);
 
-        int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-        if (listIdx >= 0) {
-            static const uint8_t colX[2] = { 0u, 127u };
-            const uint16_t maxCells = 14u;
-            uint16_t startIdx = 0;
+        static const uint8_t colX[2] = { 0u, 127u };
+        const uint16_t maxCells = 14u;
+        uint16_t startIdx = 0;
 
-            if (g.nCh > maxCells) {
-                uint16_t curPos = 0;
-                for (uint16_t k = 0; k < g.nCh; k++) {
-                    uint32_t fk = g.mikeMode ? pocsag_channel_freq_at(listIdx, k) : g_chanFreq[k];
-                    if (fk == g.current_freq) {
-                        curPos = k;
-                        break;
-                    }
-                }
-                if (curPos >= maxCells / 2u) {
-                    startIdx = (uint16_t)(curPos - maxCells / 2u);
-                    if (startIdx + maxCells > g.nCh)
-                        startIdx = (uint16_t)(g.nCh - maxCells);
+        /* Position courante dans la vue linéaire */
+        uint16_t curPos = 0;
+        for (uint16_t k = 0; k < g_nCells; k++) {
+            uint8_t  li  = g_cells[k].list;
+            uint16_t cid = g_cells[k].idx;
+            if (li < g_nLists &&
+                pocsag_channel_freq_at(g_lists[li].idx, cid) == g.current_freq) {
+                curPos = k;
+                break;
+            }
+        }
+        if (g_nCells > maxCells) {
+            if (curPos >= maxCells / 2u) {
+                startIdx = (uint16_t)(curPos - maxCells / 2u);
+                if (startIdx + maxCells > g_nCells)
+                    startIdx = (uint16_t)(g_nCells - maxCells);
+            }
+        }
+
+        char label[16];
+        uint16_t displayed = 0;
+        for (uint16_t k = startIdx; k < g_nCells && displayed < maxCells; k++) {
+            uint8_t  li  = g_cells[k].list;
+            uint16_t cid = g_cells[k].idx;
+            if (li >= g_nLists) continue;
+
+            char base[12];
+            pocsag_channel_label_at(g_lists[li].idx, cid, base, sizeof(base));
+
+            snprintf(label, sizeof(label), "%s", base);
+            
+            if (!g_lists[li].mikeMode && k < 32u && (g.msgChMask & (1u << k))) {
+                size_t len = strlen(label);
+                if (len + 1u < sizeof(label)) {
+                    label[len] = '>';
+                    label[len + 1u] = '\0';
                 }
             }
 
-            char label[12];
-            uint16_t idx = startIdx;
-            for (uint16_t cell = 0; cell < maxCells && idx < g.nCh; idx++) {
-                uint32_t fr = pocsag_channel_freq_at(listIdx, idx);
-                if (!fr) continue;
-                pocsag_channel_label_at(listIdx, idx, label, sizeof(label));
-                if (!g.mikeMode && idx < 32u && (g.msgChMask & (1u << idx))) {
-                    size_t len = strlen(label);
-                    if (len + 1u < sizeof(label)) {
-                        label[len] = '>';
-                        label[len + 1u] = '\0';
-                    }
-                }
-                uint8_t col = (uint8_t)(cell / 7u);
-                uint8_t row = (uint8_t)(cell % 7u);
-                uint8_t y   = row;
-                if (col == 0) {
-                        UI_PrintStringSmallBold(label, colX[0], 0, y);
-                } else {
-                        UI_PrintStringSmallBoldRight(label, 125, y);
-                }
-                cell++;
-            }
+            uint8_t col = (uint8_t)(displayed / 7u);
+            uint8_t row = (uint8_t)(displayed % 7u);
+            if (col == 0)
+                UI_PrintStringSmallBold(label, colX[0], 0, row);
+            else
+                UI_PrintStringSmallBoldRight(label, 125, row);
+            displayed++;
         }
     } else {
         g.showScan = true;
@@ -1527,17 +1595,7 @@ static void handleKeys(void)
         return;
     }
 
-    if (key == KEY_6) {
-        g.mikeMode = !g.mikeMode;
-        g.redraw |= REDRAW_ON;
-        return;
-    }
-
-    if (key == KEY_9) {
-        g.baud = (g.baud == BAUD_512) ? BAUD_1200 : BAUD_512;
-        g.redraw |= REDRAW_ON;
-        return;
-    }
+    /* Touches 6 et 9 supprimées : mode et baud fixés par la scanlist */
 }
 
 static void backlightTick(void) {
@@ -1588,7 +1646,7 @@ static void pocsag_settle(void) {
 }
 
 /* ============================================================
- * Écoute d'un canal (baud fixé par g.baud, plus de détection)
+ * Écoute d'un canal (baud fixé par g.baud pour ce canal)
  * ============================================================ */
 static void listen(uint32_t dwell_ms) {
     sl_t *sl = g_sl;
@@ -1734,10 +1792,10 @@ static void pocsag_tune(uint32_t f) {
  * APP_RunPocsagScan
  * ============================================================ */
 void APP_RunPocsagScan(void) {
-    int8_t listIdx = pocsag_find_scanlist(POCSAG_LIST_NAME);
-    if (listIdx < 0) {
+    /* Charge les listes actives (au moins une liste non vide requise) */
+    if (!pocsag_load_lists()) {
         UI_DisplayClear();
-        UI_PrintStringSmallBold("NO " POCSAG_LIST_NAME " LIST", 0, 0, 2);
+        UI_PrintStringSmallBold("NO POCSAG LIST", 0, 0, 2);
         ST7565_BlitFullScreen();
         SYSTEM_DelayMs(1500);
         g_pocsagScanStop = true;
@@ -1747,14 +1805,9 @@ void APP_RunPocsagScan(void) {
     pocsag_hdr_load();
     pocsag_names_load();
 
-    bool truncated = false;
-    g.nCh = pocsag_load_channels(listIdx, &truncated);
-    if (truncated) {
-        UI_DisplayClear();
-        UI_PrintStringSmallBold("MAX 30 LOADED", 0, 0, 2);
-        ST7565_BlitFullScreen();
-        SYSTEM_DelayMs(1500);
-    }
+    /* Construit la vue linéaire des canaux à scanner */
+    pocsag_build_cells();
+    g.nCh = g_nCells;
 
     if (!g.nCh) {
         UI_DisplayClear();
@@ -1772,7 +1825,12 @@ void APP_RunPocsagScan(void) {
     GPIO_DisableAudioPath();
     pocsag_af_capture_open();
 
-    uint32_t first_freq = pocsag_channel_freq_at(listIdx, 0);
+    /* Première fréquence + config radio */
+    uint8_t  firstLi  = g_cells[0].list;
+    uint16_t firstIdx = g_cells[0].idx;
+    pocsag_apply_list(firstLi);
+    uint32_t first_freq = pocsag_channel_freq_at(g_lists[firstLi].idx, firstIdx);
+
     BK4819_ToggleGpioOut(BK4819_GPIO0_PIN28_RX_ENABLE, true);
     BK4819_SetFrequency(first_freq);
     BK4819_PickRXFilterPathBasedOnFrequency(first_freq);
@@ -1786,7 +1844,8 @@ void APP_RunPocsagScan(void) {
     g_cyc_base = APP_CYC_DIAGNOSTIC_START - pocsag_cycles_raw();
     g.redraw = REDRAW_ON;
 
-    g.baud = BAUD_1200;
+    /* g.baud et g.mikeMode sont positionnés par pocsag_apply_list() à chaque canal */
+
     g.rssiFloor = 0;
     g.rssiCalCount = 0;
     g.rssiFloorSet = false;
@@ -1810,12 +1869,21 @@ void APP_RunPocsagScan(void) {
     uint32_t tuned = first_freq;
     pocsag_settle();
 
-    for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g.nCh)) {
-        g.nCh = pocsag_load_channels(listIdx, NULL);
-        if (!g.nCh) { i = 0; SYSTEM_DelayMs(50); continue; }
-        if (i >= g.nCh) i = 0;
+    for (uint16_t i = 0; !g_pocsagScanStop; i = (uint16_t)((i + 1u) % g_nCells)) {
+        /* Recharge les listes (la config peut changer à chaud) */
+        if (!pocsag_load_lists()) { SYSTEM_DelayMs(50); continue; }
+        pocsag_build_cells();
+        if (!g_nCells) { i = 0; SYSTEM_DelayMs(50); continue; }
+        if (i >= g_nCells) i = 0;
 
-        uint32_t freq = pocsag_channel_freq_at(listIdx, i);
+        uint8_t  li  = g_cells[i].list;
+        uint16_t cid = g_cells[i].idx;
+        if (li >= g_nLists) continue;
+
+        /* Applique le baud/mode de la liste du canal courant */
+        pocsag_apply_list(li);
+
+        uint32_t freq = pocsag_channel_freq_at(g_lists[li].idx, cid);
         if (!freq) continue;
 
         g.current_freq = freq;

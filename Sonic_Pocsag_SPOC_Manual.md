@@ -11,16 +11,22 @@ hold the buttons for 4 seconds to reset.
 # Chirp Configuration
 
 - Use **Sonic 1K** driver for POCSAG in  [DOWNLOAD_HERE](https://github.com/Robby69400/Sonic/tree/main/.DOWNLOAD_HERE).
-- SPOC, a POCSAG scanlist 1 is required.
-- In memory mode simply press 7 to toggle between POCSAG scanlist and OFF.
+- For POCSAG 3 scanlists are required:
+    ##### SCANLIST 1: **POC_512**
+    ##### SCANLIST 2: **POC_1200**
+    ##### SCANLIST 3: **POC_ALPHA**
+- In memory mode simply press 7 to toggle between POCSAG scanlists and OFF.
+- SPOC only supports 200 channels
 
 # POCSAG use
 
 Sonic POCSAG is a standalone POCSAG paging receiver. 
 It decodes POCSAG, displays messages on screen, and keeps the last 200 pages in external flash memory.
 The decoder supports 512 and 1200 baud.
-Configure a channel to AM to use 512 bauds, it won't affect pocsag decode.
-Configure a channel to FM to use 1200 bauds
+##### Configure a channel to **Scanlist 1 to use 512 bauds.**
+##### Configure a channel to **Scanlist 2 to use 1200 bauds.**
+##### Configure a channel to **Scanlist 3 to use 1200 bauds with Alpha decode.**
+**Alpha** decode can be used in places where only numeric messages are received.
 It will scan up to 30 channels.
 
 ## Power-On and Main Screen
@@ -40,7 +46,7 @@ When Filtered:
 ## Message Size and Storage
 
 Maximum message size: 254 characters.
-External flash storage (24,576 bytes), around 200 messages with a 100 characters mean length.
+External flash storage (24,576 bytes), maximum 500 messages with a 50 characters mean length.
 
 ## Display
 **Scan:**
@@ -51,16 +57,16 @@ key * toggles name or frequencies display.
 :two: Clears all the messages
 
 ## Leds
-Slow blinking in SCAN
-Yellow LED (red + green) stays lit during reception while keyboard input and screen redraws are paused to protect decoding.
-Fast blinking afterward when a message is unread.
+**SCAN :** Green led Slow blinking
+**RECEIVING :** Yellow led stays lit during reception while keyboard input and screen redraws are paused to protect decoding.
+**UNREAD MESSAGES :** Red fast blinking when a message is unread.
 
 ## Controls
 
 EXIT Exits the current mode
 
 :arrow_backward: :arrow_forward: Scrolls through long message text, then navigates between pages at either end; holding the key repeats.
-1 toggles audio monitoring (shown as **S** on screen), which is audible only during an active reception.
+**1** toggles audio monitoring (shown as **S** on screen), which is audible only during an active reception.
 
 
 The RSSI skip threshold is automatic (calibrated floor + margin 6); no manual intervention is needed.

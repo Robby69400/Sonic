@@ -157,21 +157,29 @@ static void toggle_chan_scanlist(void)
     }
 
     ChannelAttributes_t *att = MR_GetChannelAttributes(gTxVfo->CHANNEL_SAVE);
+    if (!att) {
+        return;
+    }
 
     if (att->exclude == true) {
+        /* Réactive le canal exclu */
         att->exclude = false;
         MR_SaveChannelAttributesToFlash(gTxVfo->CHANNEL_SAVE, att);
     } else {
-#ifdef ENABLE_POCSAG
-        /* En mode POCSAG, on inverse simplement la Scanlist entre 0 et 1 */
-        gTxVfo->SCANLIST_PARTICIPATION = (gTxVfo->SCANLIST_PARTICIPATION == 0) ? 1 : 0;
-#else
         uint8_t scanlist = gTxVfo->SCANLIST_PARTICIPATION;
-        scanlist++;
-        if (scanlist > MR_CHANNELS_LIST + 1)
-            scanlist = 0;
-        gTxVfo->SCANLIST_PARTICIPATION = scanlist;
+
+#ifdef ENABLE_POCSAG
+        const uint8_t maxScanlist = 4;
+#else
+        const uint8_t maxScanlist = MR_CHANNELS_LIST;
 #endif
+
+        /* Avance circulairement sur [0 .. maxScanlist-1] */
+        if (++scanlist >= maxScanlist) {
+            scanlist = 0;
+        }
+
+        gTxVfo->SCANLIST_PARTICIPATION = scanlist;
         SETTINGS_UpdateChannel(gTxVfo->CHANNEL_SAVE, gTxVfo, true);
     }
 
