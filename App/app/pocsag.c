@@ -291,22 +291,14 @@ typedef struct {
 static sl_t          g_sl[NSL];
 static char          s_slPool[NSL * 2][MSG_MAX];
 static char          s_buf[MSG_MAX];
-
 static pocsag_hdr_t  g_hdr;
 static bool          g_hdr_dirty;
-
 static page_t        g_cur_page;
 static bool          g_cur_valid;
-
 static seen_t        g_seen[SEEN_SLOTS];
 static pocsag_name_t g_names[POCSAG_NAMES];
 static bool          g_names_dirty;
 static uint32_t      g_capFilter;
-
-static uint32_t      g_chanFreq[POCSAG_MAX_CHANNELS];
-static uint16_t      g_chanCount;
-
-/* Vue linéaire précalculée des canaux à scanner */
 static pocsag_cell_t g_cells[POCSAG_MAX_CHANNELS];
 static uint16_t      g_nCells;
 
@@ -1281,9 +1273,11 @@ static void pocsag_channel_label_at(int8_t listIdx, uint16_t idx, char *dst, siz
     }
 }
 
-static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t maxLen) {
-    int8_t listIdx = g.activeListIdx;
-    if (listIdx >= 0) {
+static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst1, size_t maxLen) {
+    if (maxLen) dst1[0] = '\0';
+    for (uint8_t li = 0; li < g_nLists; li++) {
+        int8_t listIdx = g_lists[li].idx;
+        if (listIdx < 0) continue;
         for (uint16_t ch = MR_CHANNEL_FIRST; ch <= MR_CHANNEL_LAST; ch++) {
             uint32_t f = pocsag_channel_freq(ch);
             if (f && pocsag_channel_in_list(ch, listIdx) && f == freq) {
@@ -1291,19 +1285,14 @@ static void pocsag_get_channel_label_for_freq(uint32_t freq, char *dst, size_t m
                 SETTINGS_FetchChannelName(buf, ch);
                 buf[10] = '\0';
                 if (buf[0] != '\0') {
-                    strncpy(dst, buf, maxLen - 1u);
-                    dst[maxLen - 1u] = '\0';
+                    strncpy(dst1, buf, maxLen - 1u);
+                    dst1[maxLen - 1u] = '\0';
                     return;
                 }
                 break;
             }
         }
     }
-    if (!pocsag_freq_valid(freq)) {
-        if (maxLen) dst[0] = '\0';
-        return;
-    }
-    sprintf(dst, "%u.%05u", (unsigned)(freq / 100000u), (unsigned)(freq % 100000u));
 }
 
 __attribute__((noinline))
@@ -1351,21 +1340,15 @@ static void draw(void)
 
     /* ---- Corps : page courante ou mode scan ---- */
     if (!g.showScan && g_hdr.count) {
-        char label[16];
-        if (g.mikeMode) {
-            pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
+        char lab[16];
+        lab[0] = '\0';
+        const char *capName = pocsag_name_of(p->ric);
+        if (g.cw) {
+            snprintf(lab, sizeof(lab), "%lu", (unsigned long)p->ric);
         } else {
-            const char *capName = pocsag_name_of(p->ric);
-            if (g.cw) {
-                snprintf(label, sizeof(label), "%lu", (unsigned long)p->ric);
-            } else if (capName != NULL) {
-                strncpy(label, capName, sizeof(label) - 1u);
-                label[sizeof(label) - 1u] = '\0';
-            } else {
-                pocsag_get_channel_label_for_freq(p->freq, label, sizeof(label));
-            }
+            pocsag_get_channel_label_for_freq(p->freq, lab, sizeof(lab));
         }
-        UI_PrintStringSmallBold(label, 0, 0, 0);
+        UI_PrintStringSmallBold(lab, 0, 0, 0);
 
         char fx[4];
         snprintf(fx, sizeof(fx), "F%u", PAGE_GET_FUNC(p));
